@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# PyInstaller 中间产物
+build/
+dist/
+*.spec
+
+# 临时目录与压缩包
+_MEIPASS_test/
+*.zip
+
+# 编辑器
+.vscode/
+.idea/
