@@ -15,6 +15,13 @@ HERE = Path(__file__).parent
 DIST = HERE / "dist"
 BUILD = HERE / "build"
 
+# CI（Windows runner）默认 stdout 为 cp1252，中文 print 会抛 UnicodeEncodeError
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
+
 
 def check_pyinstaller():
     try:
