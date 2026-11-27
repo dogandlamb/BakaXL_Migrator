@@ -45,7 +45,7 @@ python build.py
 
 `.github/workflows/build.yml`：
 
-- push 到 `main` / 发起 PR → 语法检查 + 构建 + 冒烟测试（启动 exe 验证不闪退），产物上传为 Artifact
+- push 到 `main` / 发起 PR → 语法检查 + 构建 + 冒烟测试（主要验证启动 exe 时不会闪退），产物上传为 Artifact
 - push `v*` tag → 额外把 exe 自动发布到 GitHub Releases
 
 ## 更新日志
