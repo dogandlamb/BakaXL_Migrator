@@ -243,20 +243,251 @@ def _library_applies(lib: dict) -> bool:
     return allowed
 
 
+def _maven_to_jar_path(coord: str) -> str:
+    """
+    把 Maven 坐标转成 libraries/ 下的相对路径。
+    格式：group:artifact:version[:classifier][@extension]
+    例如：
+      com.google.guava:guava:31.1-jre
+        → com/google/guava/guava/31.1-jre/guava-31.1-jre.jar
+      net.minecraftforge:fmlloader:1.20.1-47.4.20
+        → net/minecraftforge/fmlloader/1.20.1-47.4.20/fmlloader-1.20.1-47.4.20.jar
+      net.minecraftforge:mergetool:1.1.5:api
+        → net/minecraftforge/mergetool/1.1.5/mergetool-1.1.5-api.jar
+    """
+    coord = coord.split("@")[0]  # 去掉 @zip 之类的后缀
+    parts = coord.split(":")
+    if len(parts) < 3:
+        return ""
+    group, artifact, version = parts[0], parts[1], parts[2]
+    classifier = parts[3] if len(parts) > 3 else ""
+    group_path = group.replace(".", "/")
+    jar_name = f"{artifact}-{version}"
+    if classifier:
+        jar_name += f"-{classifier}"
+    jar_name += ".jar"
+    return f"{group_path}/{artifact}/{version}/{jar_name}"
+
+
+def _lib_to_target_rels(lib: dict) -> list[str]:
+    """
+    从 version.json 的一条 library 条目推断它在 libraries/ 下的相对路径列表。
+    优先用 downloads.artifact.path，缺失则从 name（Maven 坐标）推断。
+    同时收集 natives-windows classifier。
+    """
+    results: list[str] = []
+
+    # artifact
+    artifact = lib.get("downloads", {}).get("artifact", {})
+    if artifact.get("path"):
+        results.append(artifact["path"])
+    else:
+        # 从 Maven 坐标推断
+        name = lib.get("name", "")
+        inferred = _maven_to_jar_path(name)
+        if inferred:
+            results.append(inferred)
+
+    # natives-windows classifier
+    classifies = lib.get("downloads", {}).get("classifiers", {})
+    # 兼容 BakaXL 可能用的 classifies 拼写
+    if not classifies:
+        classifies = lib.get("downloads", {}).get("classifies", {})
+    native = classifies.get("natives-windows")
+    if native and native.get("path"):
+        results.append(native["path"])
+
+    return results
+
+
+def _find_loader_version_json(bxl: BakaXLPaths, mc_ver: str, loader_id: str, loader_type: str) -> Optional[Path]:
+    """
+    定位 loader 自己的 version.json。
+    Forge:   meta/net.minecraftforge/<loader_ver>.json
+    Fabric:  meta/net.fabricmc.fabric-loader/<ver>.json
+    Quilt:   meta/org.quiltmc.quilt-loader/<ver>.json
+    NeoForge: meta/net.neoforged/<ver>.json
+    """
+    if loader_type == "vanilla" or not loader_id:
+        return None
+
+    # loader_id 格式: "forge-47.4.20", "fabric-0.15.3", "neoforge-21.1.93"
+    parts = loader_id.split("-", 1)
+    loader_ver = parts[1] if len(parts) > 1 else loader_id
+
+    candidates: list[Path] = []
+
+    if loader_type == "forge":
+        forge_meta = bxl.meta / "net.minecraftforge"
+        if forge_meta.exists():
+            candidates.append(forge_meta / f"{loader_ver}.json")
+            # 也试试带 MC 前缀的
+            candidates.append(forge_meta / f"{mc_ver}-{loader_ver}.json")
+
+    elif loader_type == "fabric":
+        fabric_meta = bxl.meta / "net.fabricmc.fabric-loader"
+        if fabric_meta.exists():
+            candidates.append(fabric_meta / f"{loader_ver}.json")
+
+    elif loader_type == "quilt":
+        quilt_meta = bxl.meta / "org.quiltmc.quilt-loader"
+        if quilt_meta.exists():
+            candidates.append(quilt_meta / f"{loader_ver}.json")
+
+    elif loader_type == "neoforge":
+        neo_meta = bxl.meta / "net.neoforged"
+        if neo_meta.exists():
+            candidates.append(neo_meta / f"{loader_ver}.json")
+            candidates.append(neo_meta / f"{mc_ver}-{loader_ver}.json")
+
+    for c in candidates:
+        if c.exists():
+            return c
+    return None
+
+
+def _collect_version_json_recursive(
+    bxl: BakaXLPaths,
+    version_json_path: Path,
+    core_files: list[CoreFileEntry],
+    seen_targets: set[str],
+    visited: set[str],
+    report: Callable[[str], None],
+):
+    """
+    递归解析 version.json（含 inheritsFrom 链），收集所有 libraries jar。
+    """
+    resolved = str(version_json_path.resolve())
+    if resolved in visited:
+        return
+    visited.add(resolved)
+
+    if not version_json_path.exists():
+        report(f"  version.json 不存在: {version_json_path.name}")
+        return
+
+    try:
+        vj = json.loads(version_json_path.read_text(encoding="utf-8"))
+    except Exception as e:
+        report(f"  version.json 解析失败: {e}")
+        return
+
+    vj_id = vj.get("id", version_json_path.stem)
+    report(f"  解析 {vj_id} ({len(vj.get('libraries', []))} 条 libraries)...")
+
+    # 1. 收集 libraries 数组中的 jar
+    for lib in vj.get("libraries", []):
+        if not _library_applies(lib):
+            continue
+        for rel in _lib_to_target_rels(lib):
+            _add_if_exists(bxl, core_files, seen_targets, "libraries/" + rel, lib.get("name", "?"))
+
+    # 2. MC client jar（只有原版 version.json 有 downloads.client）
+    client_dl = vj.get("downloads", {}).get("client")
+    if client_dl:
+        # 优先用 path 字段（如果有）
+        if client_dl.get("path"):
+            _add_if_exists(bxl, core_files, seen_targets,
+                           "libraries/" + client_dl["path"], "MC client jar")
+        else:
+            # 从磁盘扫描：libraries/com/mojang/minecraft/<ver>/minecraft-<ver>-client.jar
+            mc_ver = vj.get("id", "")
+            client_dir = bxl.libraries / "com" / "mojang" / "minecraft"
+            if client_dir.exists():
+                for ver_dir in client_dir.iterdir():
+                    if ver_dir.is_dir():
+                        for jar in ver_dir.glob("minecraft-*-client.jar"):
+                            rel = jar.relative_to(bxl.minecraft).as_posix()
+                            _add_if_exists(bxl, core_files, seen_targets, rel, f"MC client jar ({ver_dir.name})")
+
+    # 3. assets index json
+    asset_index = vj.get("assetIndex", {})
+    if asset_index.get("id"):
+        _add_if_exists(bxl, core_files, seen_targets,
+                       f"assets/indexes/{asset_index['id']}.json", "assets index")
+        # 同时收集 assets objects
+        _collect_assets_objects(bxl, asset_index["id"], core_files, seen_targets, report)
+
+    # 4. Forge 处理器产物（client slim/extra/srg jar）
+    _collect_forge_processor_outputs(bxl, core_files, seen_targets)
+
+    # 5. 递归处理 inheritsFrom
+    inherits = vj.get("inheritsFrom")
+    if inherits:
+        parent_path = bxl.meta / META_MC_DIR / f"{inherits}.json"
+        if parent_path.exists():
+            report(f"  继承自 {inherits}，继续解析...")
+            _collect_version_json_recursive(bxl, parent_path, core_files, seen_targets, visited, report)
+
+
+def _collect_assets_objects(
+    bxl: BakaXLPaths,
+    index_id: str,
+    core_files: list[CoreFileEntry],
+    seen: set[str],
+    report: Callable[[str], None],
+):
+    """
+    收集 assets/objects/ 下的资源文件。
+    先读 assets/indexes/<id>.json，按哈希表收集 assets/objects/<前两位>/<完整哈希>。
+    """
+    index_path = bxl.assets / "indexes" / f"{index_id}.json"
+    if not index_path.exists():
+        report(f"  assets index 不存在: {index_id}.json")
+        return
+
+    try:
+        idx = json.loads(index_path.read_text(encoding="utf-8"))
+    except Exception:
+        return
+
+    objects = idx.get("objects", {})
+    count = 0
+    for name, info in objects.items():
+        h = info.get("hash", "")
+        if len(h) >= 2:
+            obj_path = bxl.assets / "objects" / h[:2] / h
+            if obj_path.exists():
+                rel = obj_path.relative_to(bxl.minecraft).as_posix()
+                _add_if_exists(bxl, core_files, seen, rel, f"asset: {name}")
+                count += 1
+    report(f"  assets objects: {count}/{len(objects)} 个文件")
+
+
+def _collect_forge_processor_outputs(
+    bxl: BakaXLPaths,
+    core_files: list[CoreFileEntry],
+    seen: set[str],
+):
+    """
+    收集 Forge 安装处理器生成的产物 jar。
+    这些在 libraries/net/minecraft/client/<mcver>-<timestamp>/ 下：
+      client-*-slim.jar, client-*-extra.jar, client-*-srg.jar
+    """
+    client_base = bxl.libraries / "net" / "minecraft" / "client"
+    if not client_base.exists():
+        return
+    for ver_dir in client_base.iterdir():
+        if not ver_dir.is_dir():
+            continue
+        for jar in ver_dir.glob("client-*.jar"):
+            rel = jar.relative_to(bxl.minecraft).as_posix()
+            _add_if_exists(bxl, core_files, seen, rel, f"Forge processor: {jar.name}")
+
+
 def collect_core_files(
     bxl: BakaXLPaths,
     instance: Instance,
     progress: Optional[Callable[[int, int, str], None]] = None,
 ) -> list[CoreFileEntry]:
     """
-    从 instance 的 MC 版本 + loader 信息出发，精准收集所有需要打包的核心 jar。
+    从 instance 的 MC 版本 + loader 信息出发，精准收集所有需要打包的核心文件。
 
     策略：
-    1. 读 version.json → 遍历 libraries 数组（只保留 Windows 适用的）
-    2. 每个 library 取 downloads.artifact.path（可选）+ downloads.classifies.natives-windows.path（如有）
-    3. 额外：MC client jar（downloads.client.path）+ assets index json
-    4. 额外：Forge/Fabric loader jar（从 manifest 或扫描 libraries 推断）
-    5. 额外：Forge/Fabric loader 的传递依赖（它自己会带一个 version.json，递归解析）
+    1. 找到 loader 的 version.json（如果有），递归解析 inheritsFrom 链
+    2. 如果没有 loader，直接解析 MC 原版的 version.json
+    3. 每条 library 从 Maven 坐标推断 jar 路径
+    4. 收集 MC client jar、assets index + objects、Forge 处理器产物
     """
     steps: list[str] = []
 
@@ -267,78 +498,51 @@ def collect_core_files(
 
     core_files: list[CoreFileEntry] = []
     seen_targets: set[str] = set()
+    visited: set[str] = set()
 
-    # ---------- 1. 确定 version.json ----------
+    # ---------- 1. 确定 MC 版本 ----------
     mc_ver = instance.mc_version
     if not mc_ver:
-        # 从 options.txt 猜？没有 manifest 就跳过核心打包
         _report(f"实例 {instance.name} 无 manifest.json，尝试扫描推断版本...")
-        # fallback: 尝试找 meta 下唯一的 mc version
         if (bxl.meta / META_MC_DIR).exists():
-            versions = sorted(p.name for p in (bxl.meta / META_MC_DIR).iterdir())
+            versions = sorted(p.stem for p in (bxl.meta / META_MC_DIR).iterdir() if p.suffix == ".json")
             if versions:
-                mc_ver = versions[-1]  # 猜最后一个
+                mc_ver = versions[-1]
 
-    version_json_path = None
-    if mc_ver:
-        version_json_path = bxl.meta / META_MC_DIR / f"{mc_ver}.json"
-
-    if not version_json_path or not version_json_path.exists():
-        _report("无法定位 version.json，跳过核心打包")
+    if not mc_ver:
+        _report("无法确定 MC 版本，跳过核心打包")
         return core_files
 
-    _report(f"解析 MC {mc_ver} 的依赖链...")
-
-    # ---------- 2. 解析 version.json ----------
-    try:
-        version_json = json.loads(version_json_path.read_text(encoding="utf-8"))
-    except Exception as e:
-        _report(f"version.json 解析失败: {e}")
-        return core_files
-
-    # 2a. MC client jar（在 downloads.client.path）
-    client_dl = version_json.get("downloads", {}).get("client")
-    if client_dl and "path" in client_dl:
-        target_rel = client_dl["path"]  # e.g. "net/minecraft/client/1.20.1-xxx/client-xxx.jar"
-        _add_if_exists(bxl, core_files, seen_targets, "libraries/" + target_rel, "client jar")
-
-    # 2b. MC libraries 数组
-    for lib in version_json.get("libraries", []):
-        if not _library_applies(lib):
-            continue
-        dl = lib.get("downloads", {})
-        # artifact
-        artifact = dl.get("artifact", {})
-        if artifact.get("path"):
-            _add_if_exists(bxl, core_files, seen_targets,
-                           "libraries/" + artifact["path"],
-                           lib.get("name", "?"))
-        # natives-windows
-        classifies = dl.get("classifies", {})
-        native = classifies.get("natives-windows") or classifies.get("natives")
-        if native and native.get("path"):
-            _add_if_exists(bxl, core_files, seen_targets,
-                           "libraries/" + native["path"],
-                           f"{lib.get('name')} natives")
-
-    # 2c. assets index json
-    asset_index = version_json.get("assetIndex", {})
-    if asset_index.get("id") and asset_index.get("url"):
-        _add_if_exists(bxl, core_files, seen_targets,
-                       f"assets/indexes/{asset_index['id']}.json",
-                       "assets index")
-
-    _report(f"MC 基础依赖收集完成（{len(core_files)} 个 jar）")
-
-    # ---------- 3. Forge/Fabric loader ----------
+    # ---------- 2. 定位入口 version.json ----------
     loader_id = instance.loader_id
     loader_type = instance.mod_loader
-    if loader_id and loader_type != "vanilla":
-        _report(f"收集 {loader_type} loader 依赖...")
-        loader_files = _collect_loader_deps(bxl, loader_id, loader_type, core_files, seen_targets)
-        _report(f"{loader_type} loader 额外依赖 {loader_files} 个")
 
-    # ---------- 4. 汇总 ----------
+    # 优先从 loader 的 version.json 开始（它会 inheritsFrom MC 原版）
+    entry_json = None
+    if loader_type != "vanilla" and loader_id:
+        entry_json = _find_loader_version_json(bxl, mc_ver, loader_id, loader_type)
+        if entry_json:
+            _report(f"找到 {loader_type} version.json: {entry_json.name}")
+
+    # 没有 loader 或找不到 loader json，直接用 MC 原版
+    if not entry_json:
+        entry_json = bxl.meta / META_MC_DIR / f"{mc_ver}.json"
+
+    if not entry_json.exists():
+        _report(f"version.json 不存在: {entry_json}")
+        return core_files
+
+    # ---------- 3. 递归收集 ----------
+    _report(f"开始解析依赖链（MC {mc_ver}, loader={loader_type}）...")
+    _collect_version_json_recursive(bxl, entry_json, core_files, seen_targets, visited, _report)
+
+    # ---------- 4. 额外兜底：扫描 natives 目录 ----------
+    natives_dir = bxl.natives
+    if natives_dir.exists():
+        for dll in natives_dir.rglob("*.dll"):
+            rel = dll.relative_to(bxl.minecraft).as_posix()
+            _add_if_exists(bxl, core_files, seen_targets, rel, f"native: {dll.name}")
+
     _report(f"核心文件总计 {len(core_files)} 个")
     return core_files
 
@@ -356,7 +560,6 @@ def _add_if_exists(
     seen.add(target_rel)
     full_path = bxl.minecraft / target_rel
     if not full_path.exists():
-        # 允许缺失（不同 OS 会有不同的 native jar）
         return
     zip_inner = "_core/" + target_rel.replace("\\", "/")
     core_files.append(CoreFileEntry(
@@ -364,95 +567,6 @@ def _add_if_exists(
         zip_inner=zip_inner,
         source_path=full_path,
     ))
-
-
-def _collect_loader_deps(
-    bxl: BakaXLPaths,
-    loader_id: str,
-    loader_type: str,
-    core_files: list[CoreFileEntry],
-    seen: set[str],
-) -> int:
-    """
-    收集 Forge/Fabric loader 的核心 jar。
-    策略：直接从 libraries/ 里 glob 出对应 loader 的所有相关 jar。
-    Forge jar 命名规则：forge-<mcver>-<loaderver>-[client|universal].jar + fmlloader + fmlcore + bootstraplauncher ...
-    Fabric 命名：fabric-loader-<ver>.jar 等。
-    """
-    # 从 loader_id 里拆出版本号
-    # forge-47.4.20 → 47.4.20, fabric-0.15.3 → 0.15.3
-    parts = loader_id.split("-")
-    loader_ver = parts[-1] if parts else loader_id
-
-    count_before = len(core_files)
-    lib_dir = bxl.libraries
-
-    if loader_type == "forge":
-        # Forge 在 libraries/net/minecraftforge/ 下
-        forge_root = lib_dir / "net" / "minecraftforge"
-        if forge_root.exists():
-            # forge/ 目录
-            forge_dir = forge_root / "forge" / f"{loader_ver}"
-            if forge_dir.exists():
-                for jar in forge_dir.glob("*.jar"):
-                    rel = _rel_to_minecraft(bxl, jar)
-                    _add_if_exists(bxl, core_files, seen, rel)
-            # fmlloader + fmlcore + fmlearlydisplay + javafmllanguage + lowcodelanguage + mclanguage
-            for sub in ["fmlloader", "fmlcore", "fmlearlydisplay",
-                        "javafmllanguage", "lowcodelanguage", "mclanguage",
-                        "forge-transformers", "bootstraplauncher", "forge",
-                        "securejarhandler", "installertools", "mergetool", "mergetool-api"]:
-                sub_dir = forge_root / sub
-                if sub_dir.exists():
-                    for ver_dir in sub_dir.iterdir():
-                        if ver_dir.is_dir() and ver_dir.name == loader_ver or (
-                            loader_ver in ver_dir.name
-                        ):
-                            for jar in ver_dir.glob("*.jar"):
-                                rel = _rel_to_minecraft(bxl, jar)
-                                _add_if_exists(bxl, core_files, seen, rel)
-
-        # cpw/mods/ 下的 bootstraplauncher/modlauncher/securejarhandler 也是 Forge 依赖
-        cpw_root = lib_dir / "cpw" / "mods"
-        if cpw_root.exists():
-            for sub in ["bootstraplauncher", "modlauncher", "securejarhandler", "fmlcore", "modlauncher"]:
-                sub_dir = cpw_root / sub
-                if sub_dir.exists():
-                    for ver_dir in sub_dir.iterdir():
-                        if ver_dir.is_dir():
-                            for jar in ver_dir.glob("*.jar"):
-                                rel = _rel_to_minecraft(bxl, jar)
-                                _add_if_exists(bxl, core_files, seen, rel)
-
-    elif loader_type == "fabric":
-        # Fabric 在 libraries/net/fabricmc/ 下
-        fabric_root = lib_dir / "net" / "fabricmc"
-        if fabric_root.exists():
-            for sub in fabric_root.iterdir():
-                if sub.is_dir():
-                    for ver_dir in sub.iterdir():
-                        if ver_dir.is_dir():
-                            for jar in ver_dir.glob("*.jar"):
-                                rel = _rel_to_minecraft(bxl, jar)
-                                _add_if_exists(bxl, core_files, seen, rel)
-        # fabric-loader 还在 org/fabricmc/fabric-loader/
-        fl_dir = lib_dir / "org" / "fabricmc" / "fabric-loader"
-        if fl_dir.exists():
-            for ver_dir in fl_dir.iterdir():
-                if ver_dir.is_dir():
-                    for jar in ver_dir.glob("*.jar"):
-                        rel = _rel_to_minecraft(bxl, jar)
-                        _add_if_exists(bxl, core_files, seen, rel)
-
-    return len(core_files) - count_before
-
-
-def _rel_to_minecraft(bxl: BakaXLPaths, jar_path: Path) -> str:
-    """把 libraries/natives 下的绝对路径转成相对于 .BakaXL/minecraft/ 的路径"""
-    try:
-        return jar_path.relative_to(bxl.minecraft).as_posix()
-    except ValueError:
-        return jar_path.relative_to(bxl.root).as_posix()
 
 
 # ---------------------------------------------------------------------------
