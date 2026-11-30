@@ -28,11 +28,13 @@ zip 内部结构（扁平）：
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import platform
 import shutil
 import sys
+import urllib.request
 import zipfile
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -44,7 +46,7 @@ from typing import Callable, Optional
 # 常量
 # ---------------------------------------------------------------------------
 
-TOOL_VERSION = "1.1.0"
+TOOL_VERSION = "1.1.1"
 
 # 需要从实例 .minecraft/ 中排除的目录/文件（纯缓存、日志、进程锁）
 INSTANCE_EXCLUDES = {
@@ -266,6 +268,12 @@ class CoreFileEntry:
     zip_inner: str
     # 源文件路径（导出时读取）
     source_path: Optional[Path] = None
+    # 本地缺失时的官方下载信息（仅导出阶段使用，不修改源机文件）
+    download_url: Optional[str] = None
+    sha1: Optional[str] = None
+    size: Optional[int] = None
+    # 可选文件下载失败只警告，不影响 complete（目前仅 log_configs）
+    optional: bool = False
 
 
 @dataclass
@@ -298,6 +306,7 @@ class ExportResult:
     complete: bool
     missing: list[str]
     warnings: list[str]
+    downloaded_files: int = 0
 
 
 @dataclass
@@ -456,22 +465,21 @@ def _maven_to_jar_path(coord: str) -> str:
     return f"{group_path}/{artifact}/{version}/{jar_name}"
 
 
-def _lib_to_target_rels(lib: dict) -> list[str]:
-    """
-    从 version.json 的一条 library 条目推断它在 libraries/ 下的相对路径列表。
-    优先用 downloads.artifact.path，缺失则从 name（Maven 坐标）推断。
-    同时收集 Windows natives classifier。
-    """
-    results: list[str] = []
+def _lib_to_core_specs(lib: dict) -> list[tuple[str, dict]]:
+    """返回 (libraries 相对路径, 官方下载信息)，包含 Windows natives classifier。"""
+    results: list[tuple[str, dict]] = []
     downloads = lib.get("downloads") or {}
 
     artifact = downloads.get("artifact") or {}
+    classifiers = downloads.get("classifiers") or downloads.get("classifies") or {}
     if artifact.get("path"):
-        results.append(artifact["path"])
-    else:
+        results.append((artifact["path"], artifact))
+    elif not classifiers:
+        # 没有 downloads.classifiers 才从 Maven 坐标推断主 jar。
+        # 旧版 jinput-platform 等只有 natives，没有主 jar，不能凭空补路径。
         inferred = _maven_to_jar_path(lib.get("name", ""))
         if inferred:
-            results.append(inferred)
+            results.append((inferred, {}))
 
     if platform.system() == "Windows":
         classifiers = downloads.get("classifiers") or downloads.get("classifies") or {}
@@ -486,9 +494,20 @@ def _lib_to_target_rels(lib: dict) -> list[str]:
         for key in keys:
             info = classifiers.get(key)
             if isinstance(info, dict) and info.get("path"):
-                results.append(info["path"])
+                results.append((info["path"], info))
 
-    return _dedup(results)
+    deduped: list[tuple[str, dict]] = []
+    seen: set[str] = set()
+    for rel, info in results:
+        if rel not in seen:
+            seen.add(rel)
+            deduped.append((rel, info))
+    return deduped
+
+
+def _lib_to_target_rels(lib: dict) -> list[str]:
+    """从 version.json 的一条 library 条目推断 libraries/ 相对路径列表。"""
+    return [rel for rel, _ in _lib_to_core_specs(lib)]
 
 
 def _find_version_json(
@@ -552,20 +571,42 @@ def _find_version_json(
     return best
 
 
-def _add_core_file(plan: CorePlan, bxl: BakaXLPaths, rel: str) -> bool:
-    """把 minecraft/<rel> 加入打包列表；不存在则记入缺失清单"""
+def _add_core_file(
+    plan: CorePlan,
+    bxl: BakaXLPaths,
+    rel: str,
+    download: Optional[dict] = None,
+    allow_download: bool = False,
+    optional: bool = False,
+) -> bool:
+    """把 minecraft/<rel> 加入打包列表；不存在则记入缺失清单。
+
+    仅当 allow_download=True（导出阶段）且 meta 提供官方 URL 时，
+    才生成待下载条目；导入自检不会因此误判为完整。
+    """
     rel = rel.replace("\\", "/")
     if rel in plan.seen:
         return True
     full = bxl.minecraft / rel
-    if not full.is_file():
+    if full.is_file():
+        source: Optional[Path] = full
+        download_url = None
+    elif allow_download and download and download.get("url"):
+        source = None
+        download_url = str(download["url"])
+    else:
         plan.add_missing(rel)
         return False
     plan.seen.add(rel)
+    size = download.get("size") if download else None
     plan.entries.append(CoreFileEntry(
         target_rel=rel,
         zip_inner="_core/" + rel,
-        source_path=full,
+        source_path=source,
+        download_url=download_url,
+        sha1=str(download.get("sha1")) if download and download.get("sha1") else None,
+        size=int(size) if size is not None else None,
+        optional=optional,
     ))
     return True
 
@@ -603,6 +644,7 @@ def _collect_version_chain(
     plan: CorePlan,
     visited: set[str],
     report: Callable[[str], None],
+    allow_downloads: bool = False,
 ):
     """
     递归解析 version.json（含 inheritsFrom 链），收集：
@@ -645,8 +687,11 @@ def _collect_version_chain(
     for lib in vj.get("libraries") or []:
         if not isinstance(lib, dict) or not _library_applies(lib):
             continue
-        for lib_rel in _lib_to_target_rels(lib):
-            _add_core_file(plan, bxl, "libraries/" + lib_rel)
+        for lib_rel, download in _lib_to_core_specs(lib):
+            _add_core_file(
+                plan, bxl, "libraries/" + lib_rel,
+                download=download, allow_download=allow_downloads,
+            )
 
     # 3. MC client jar（仅原版 version.json 有 downloads.client）
     client_dl = (vj.get("downloads") or {}).get("client")
@@ -656,6 +701,7 @@ def _collect_version_chain(
             _add_core_file(
                 plan, bxl,
                 f"libraries/com/mojang/minecraft/{cid}/minecraft-{cid}-client.jar",
+                download=client_dl, allow_download=allow_downloads,
             )
 
     # 4. assets index + objects
@@ -665,12 +711,17 @@ def _collect_version_chain(
         if _add_core_file(plan, bxl, index_rel):
             _collect_assets_objects(bxl, str(asset_index["id"]), plan, report)
 
-    # 5. log4j 配置（有的版本会引用；缺失只警告，不阻断）
+    # 5. log4j 配置（可选；导出时可从官方 URL 补齐，失败只警告）
     log_file = ((vj.get("logging") or {}).get("client") or {}).get("file") or {}
     if log_file.get("id"):
         log_rel = f"assets/log_configs/{log_file['id']}"
         if (bxl.minecraft / log_rel).is_file():
             _add_core_file(plan, bxl, log_rel)
+        elif allow_downloads and log_file.get("url"):
+            _add_core_file(
+                plan, bxl, log_rel,
+                download=log_file, allow_download=True, optional=True,
+            )
         else:
             plan.add_warning(f"日志配置未在本地找到（可忽略）: {log_rel}")
 
@@ -682,7 +733,9 @@ def _collect_version_chain(
             plan.add_missing(f"meta/{META_MC_DIR}/{inherits}.json")
         else:
             report(f"  继承自 {inherits}，继续解析...")
-            _collect_version_chain(bxl, parent, plan, visited, report)
+            _collect_version_chain(
+                bxl, parent, plan, visited, report, allow_downloads,
+            )
 
 
 def _collect_loader_libs_fallback(
@@ -737,6 +790,7 @@ def collect_core_files(
     bxl: BakaXLPaths,
     instance: Instance,
     progress: Optional[Callable[[int, int, str], None]] = None,
+    allow_downloads: bool = False,
 ) -> CorePlan:
     """
     从实例的 components / manifest / 目录信息出发，收集全部核心文件。
@@ -809,7 +863,9 @@ def collect_core_files(
 
     # ---------- 4. 递归收集 ----------
     _report(f"开始解析依赖链（MC {mc_ver}, loader={loader_kind}）...")
-    _collect_version_chain(bxl, entry_json, plan, visited, _report)
+    _collect_version_chain(
+        bxl, entry_json, plan, visited, _report, allow_downloads,
+    )
 
     # ---------- 5. natives ----------
     _collect_natives(bxl, instance, plan)
@@ -846,6 +902,25 @@ def _iter_instance_files(instance: Instance):
             yield Path(root) / fname
 
 
+def _download_core_entry(entry: CoreFileEntry) -> bytes:
+    """按 version.json 的官方 URL 下载单个缺失文件，并校验大小/SHA1。"""
+    if not entry.download_url:
+        raise ValueError("无下载地址")
+    req = urllib.request.Request(
+        entry.download_url,
+        headers={"User-Agent": f"BakaXL-Instance-Migrator/{TOOL_VERSION}"},
+    )
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        data = resp.read()
+    if entry.size is not None and len(data) != entry.size:
+        raise ValueError(f"大小不符：期望 {entry.size}，实际 {len(data)}")
+    if entry.sha1:
+        actual = hashlib.sha1(data).hexdigest().lower()
+        if actual != entry.sha1.lower():
+            raise ValueError(f"SHA1 不符：期望 {entry.sha1}，实际 {actual}")
+    return data
+
+
 def export_instance(
     instance: Instance,
     output_zip: Path,
@@ -857,11 +932,14 @@ def export_instance(
     导出一个实例到 zip。缺失文件不会中断导出，而是写入 _manifest.json 的 missing。
     """
     total_inst = _count_instance_files(instance)
-    plan = collect_core_files(bxl, instance, progress_core)
+    plan = collect_core_files(
+        bxl, instance, progress_core, allow_downloads=True,
+    )
     core_total = len(plan.entries) + 2  # + _manifest.json + 可能新增缺失
 
     missing = list(plan.missing)
     warnings = list(plan.warnings)
+    downloaded_files = 0
 
     with zipfile.ZipFile(output_zip, "w", zipfile.ZIP_DEFLATED) as zf:
         # --- 1. 实例独有文件 ---
@@ -884,15 +962,31 @@ def export_instance(
 
         # --- 3. 核心文件 + meta 描述 ---
         for jdx, entry in enumerate(plan.entries):
+            label = f"核心文件 {jdx + 1}/{len(plan.entries)}: {entry.target_rel}"
             if entry.source_path and entry.source_path.is_file():
                 zf.write(entry.source_path, entry.zip_inner)
+            elif entry.download_url:
+                # 源机尚未下载的旧版 natives 等：直接下载进 zip，不改源机环境
+                if progress:
+                    progress(total_inst + jdx + 1, total_inst + core_total,
+                             f"联网补齐 {jdx + 1}/{len(plan.entries)}: {entry.target_rel}")
+                try:
+                    data = _download_core_entry(entry)
+                    zf.writestr(entry.zip_inner, data)
+                    downloaded_files += 1
+                except Exception as exc:
+                    if entry.optional:
+                        warning = f"可选文件下载失败（可忽略）: {entry.target_rel} ({exc})"
+                        if warning not in warnings:
+                            warnings.append(warning)
+                    elif entry.target_rel not in missing:
+                        missing.append(entry.target_rel)
             else:
                 # 收集后被删/被锁：降级为缺失，不中断
                 if entry.target_rel not in missing:
                     missing.append(entry.target_rel)
             if progress:
-                progress(total_inst + jdx + 1, total_inst + core_total,
-                         f"核心文件 {jdx + 1}/{len(plan.entries)}: {entry.target_rel}")
+                progress(total_inst + jdx + 1, total_inst + core_total, label)
 
         # --- 4. _manifest.json ---
         complete = not missing
@@ -910,6 +1004,7 @@ def export_instance(
             "missing": missing,
             "warnings": warnings,
             "coreFileCount": len(plan.entries),
+            "downloadedFileCount": downloaded_files,
             "instanceFileCount": total_inst,
             "bxlRoot": str(bxl.root),
             "coreEntries": [
@@ -925,6 +1020,7 @@ def export_instance(
         complete=not missing,
         missing=missing,
         warnings=warnings,
+        downloaded_files=downloaded_files,
     )
 
 

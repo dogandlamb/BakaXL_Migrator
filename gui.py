@@ -52,6 +52,11 @@ README_TEXT = """(●ˇ∀ˇ●)，你竟然点开了！
 - 严格按当前 MC 版本收集依赖，不再混入其他版本的 client-srg/slim/extra
 - 缺少核心文件时仍会生成 zip，但会列出缺失清单，导入后 installState 标记为 incomplete
 - 导入后自动自检（components / meta / libraries）
+
+2026.11.30  V1.1.1
+- 修复 1.12 等旧版本导出缺少 lwjgl/jinput/text2speech natives 的问题
+- 本地缺文件但 meta 有官方 URL 时，导出直接下载进 zip，不修改源机 BakaXL
+- 同步补齐旧版本 log4j 配置；下载失败仍按缺失清单提示
 """
 
 
@@ -402,6 +407,8 @@ class MigrateApp:
         self._log(f"✓ 导出完成！{path}")
         self._log(f"  实例文件 {res.instance_files} 个，核心文件 {res.core_files} 个，"
                   f"总大小 {size_mb:.1f} MB")
+        if res.downloaded_files:
+            self._log(f"  联网补齐本地缺失文件 {res.downloaded_files} 个（未修改源机 BakaXL）")
         for w in res.warnings:
             self._log(f"  提示: {w}", "warn")
 
