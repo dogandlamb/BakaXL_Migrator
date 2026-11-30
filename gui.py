@@ -23,7 +23,7 @@ from bakaxl_tool import (
 
 APP_TITLE = "BakaXL 实例迁移工具"
 AUTHOR = "dogandlamb"
-BUILD_DATE = "2026.11.26"
+BUILD_DATE = "2026.11.30"
 
 README_TEXT = """(●ˇ∀ˇ●)，你竟然点开了！
 我也不知道这个工具会发展成什么 (ˉ▽ˉ；)...
@@ -44,6 +44,14 @@ README_TEXT = """(●ˇ∀ˇ●)，你竟然点开了！
 
 2026.11.28
 ┭┮﹏┭┮，似乎导入后无法启动游戏，已解决此问题
+
+2026.11.30  V1.1.0
+- 重写核心解析：forge / neoforge / fabric / quilt 统一读 meta version.json，不再硬编码版本
+- 导出时一并打包 meta/<loader>/<版本>.json，目标机无需联网补文件
+- 非原版实例也能正确识别 loader（读取 package.info 的 components）
+- 严格按当前 MC 版本收集依赖，不再混入其他版本的 client-srg/slim/extra
+- 缺少核心文件时仍会生成 zip，但会列出缺失清单，导入后 installState 标记为 incomplete
+- 导入后自动自检（components / meta / libraries）
 """
 
 
@@ -224,6 +232,8 @@ class MigrateApp:
         self.log = tk.Text(log_frame, height=6, state="disabled", wrap="word",
                            font=("Consolas", 9))
         self.log.pack(fill="both", expand=True, padx=5, pady=5)
+        self.log.tag_configure("err", foreground="#c00000")
+        self.log.tag_configure("warn", foreground="#b06000")
 
     def _show_readme(self):
         win = tk.Toplevel(self.root)
@@ -264,9 +274,9 @@ class MigrateApp:
 
     # ------------------------------------------------------------------ helpers
 
-    def _log(self, msg: str):
+    def _log(self, msg: str, tag: str | None = None):
         self.log.configure(state="normal")
-        self.log.insert("end", msg + "\n")
+        self.log.insert("end", msg + "\n", tag)
         self.log.see("end")
         self.log.configure(state="disabled")
 
@@ -373,7 +383,7 @@ class MigrateApp:
 
         def do_work():
             try:
-                inst_files, core_files = export_instance(
+                res = export_instance(
                     inst, zip_path, self.bxl,
                     progress=lambda c, t, l: self.root.after(
                         0, self._set_progress, c, t, l),
@@ -382,22 +392,46 @@ class MigrateApp:
                 )
                 size_mb = zip_path.stat().st_size / 1024 / 1024
                 self.root.after(0, self._on_export_done,
-                                inst.name, zip_path, inst_files, core_files, size_mb)
+                                inst.name, zip_path, res, size_mb)
             except Exception as e:
                 self.root.after(0, self._on_export_fail, str(e))
 
         threading.Thread(target=do_work, daemon=True).start()
 
-    def _on_export_done(self, name, path, inst_n, core_n, size_mb):
+    def _on_export_done(self, name, path, res, size_mb):
         self._log(f"✓ 导出完成！{path}")
-        self._log(f"  实例文件 {inst_n} 个，核心文件 {core_n} 个，总大小 {size_mb:.1f} MB")
+        self._log(f"  实例文件 {res.instance_files} 个，核心文件 {res.core_files} 个，"
+                  f"总大小 {size_mb:.1f} MB")
+        for w in res.warnings:
+            self._log(f"  提示: {w}", "warn")
+
+        if res.missing:
+            self._log(f"✗ 缺少 {len(res.missing)} 个核心文件（包已生成，导入后会标记为不完整）：",
+                      "err")
+            for m in res.missing[:30]:
+                self._log(f"    - {m}", "err")
+            if len(res.missing) > 30:
+                self._log(f"    ... 其余 {len(res.missing) - 30} 项见 _manifest.json", "err")
+            preview = "\n".join(res.missing[:8])
+            more = f"\n... 共 {len(res.missing)} 项" if len(res.missing) > 8 else ""
+            if self._msg(
+                "导出完成（不完整）",
+                f"实例「{name}」已导出至：\n{path}\n\n"
+                f"⚠ 缺少 {len(res.missing)} 个核心文件，导入后可能无法启动：\n"
+                f"{preview}{more}\n\n完整清单见日志和包内 _manifest.json。\n\n"
+                f"是否打开所在文件夹？",
+                "question",
+            ):
+                _open_in_explorer(path.parent)
+        else:
+            self._log("  ✓ 核心依赖完整（complete=true）")
+            if self._msg("导出完成",
+                          f"实例「{name}」已导出至：\n{path}\n\n大小 {size_mb:.1f} MB\n\n是否打开所在文件夹？",
+                          "question"):
+                _open_in_explorer(path.parent)
         self.progress.configure(value=0)
         self.lbl_pct.configure(text="100%")
         self._set_busy(False)
-        if self._msg("导出完成",
-                      f"实例「{name}」已导出至：\n{path}\n\n大小 {size_mb:.1f} MB\n\n是否打开所在文件夹？",
-                      "question"):
-            _open_in_explorer(path.parent)
 
     def _on_export_fail(self, msg: str):
         self._log(f"✗ 导出失败: {msg}")
@@ -423,14 +457,14 @@ class MigrateApp:
 
         def do_work():
             try:
-                final_name, inst_n, core_n = import_instance(
+                res = import_instance(
                     zip_path, target_name=None,
                     bxl=self.bxl,
                     conflict_action="ask",
                     progress=lambda c, t, l: self.root.after(
                         0, self._set_progress, c, t, l),
                 )
-                self.root.after(0, self._on_import_done, final_name, inst_n, core_n)
+                self.root.after(0, self._on_import_done, res)
             except ImportConflict as exc:
                 self.root.after(0, self._handle_conflict_dialog, zip_path, exc)
             except Exception as e:
@@ -506,7 +540,7 @@ class MigrateApp:
 
         def do_work():
             try:
-                final_name, inst_n, core_n = import_instance(
+                res = import_instance(
                     zip_path, target_name=None,
                     bxl=self.bxl,
                     conflict_action=action,
@@ -514,22 +548,44 @@ class MigrateApp:
                     progress=lambda c, t, l: self.root.after(
                         0, self._set_progress, c, t, l),
                 )
-                self.root.after(0, self._on_import_done, final_name, inst_n, core_n)
+                self.root.after(0, self._on_import_done, res)
             except Exception as e:
                 self.root.after(0, self._on_import_fail, str(e))
 
         threading.Thread(target=do_work, daemon=True).start()
 
-    def _on_import_done(self, name, inst_n, core_n):
-        self._log(f"✓ 导入完成！实例名「{name}」")
-        self._log(f"  实例文件 {inst_n} 个，核心文件 {core_n} 个")
+    def _on_import_done(self, res):
+        self._log(f"✓ 导入完成！实例名「{res.name}」")
+        self._log(f"  实例文件 {res.instance_files} 个，核心文件 {res.core_files} 个")
+        for w in res.warnings:
+            self._log(f"  提示: {w}", "warn")
+
+        if res.complete:
+            self._log("  ✓ 自检通过，installState=installed")
+            self._msg("导入完成",
+                      f"实例「{res.name}」已成功导入到：\n"
+                      f"{self.bxl.instances / res.name}\n\n"
+                      f"请在 BakaXL 中打开该实例开始游戏。", "info")
+        else:
+            self._log(f"✗ 自检未通过：缺少 {len(res.missing)} 个核心文件，"
+                      f"installState=incomplete", "err")
+            for m in res.missing[:30]:
+                self._log(f"    - {m}", "err")
+            if len(res.missing) > 30:
+                self._log(f"    ... 其余 {len(res.missing) - 30} 项略", "err")
+            preview = "\n".join(res.missing[:8])
+            more = f"\n... 共 {len(res.missing)} 项" if len(res.missing) > 8 else ""
+            self._msg("导入完成（不完整）",
+                      f"实例「{res.name}」已导入到：\n"
+                      f"{self.bxl.instances / res.name}\n\n"
+                      f"⚠ 自检发现缺少 {len(res.missing)} 个核心文件，游戏可能无法启动：\n"
+                      f"{preview}{more}\n\n"
+                      f"完整清单见日志。installState 已标记为 incomplete。",
+                      "warning")
+
         self.progress.configure(value=0)
         self.lbl_pct.configure(text="100%")
         self._set_busy(False)
-        self._msg("导入完成",
-                   f"实例「{name}」已成功导入到：\n"
-                   f"{self.bxl.instances / name}\n\n"
-                   f"请在 BakaXL 中打开该实例开始游戏。", "info")
         self._refresh()
 
     def _on_import_fail(self, msg: str):

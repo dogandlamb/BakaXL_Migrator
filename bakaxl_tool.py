@@ -4,22 +4,26 @@ BakaXL v4 实例打包/迁移工具 — 核心逻辑模块
 职责：
 1. 自动发现 BakaXL 数据目录
 2. 列出所有实例
-3. 解析 manifest.json + version.json 精准提取 MC 核心依赖链
-4. 导出：实例独有文件 + 核心依赖 → zip
-5. 导入：zip → 恢复实例 + 核心 jar + 冲突处理
+3. 依据 package.info 的 components / CurseForge manifest / 目录兜底识别 MC 版本与 loader
+4. 解析 loader 的 meta version.json（forge / neoforge / fabric / quilt 统一处理）
+5. 导出：实例独有文件 + 核心依赖 + meta 版本描述 → zip，并生成缺失清单
+6. 导入：zip → 恢复实例 + 核心文件 + meta，并做自检回写 installState
 
 zip 内部结构（扁平）：
-  ├── _manifest.json          # 本工具生成的元数据（工具版本、导出时间、MC 版本、loader 版本、打包路径映射）
+  ├── _manifest.json          # 本工具生成的元数据（工具版本、MC 版本、loader、complete/missing）
   ├── manifest.json           # BakaXL 原有的 CurseForge 格式 manifest（如果实例有）
   ├── package.info            # BakaXL 实例元信息（如果实例有）
   ├── playtime-stats.json     # 游戏时长统计（如果实例有）
   ├── .minecraft/             # 实例独有文件（mods, config, saves, resourcepacks, options.txt, ...）
-  └── _core/                  # 核心依赖（MC jar + Forge/Fabric loader + libraries + natives + assets）
-      └── library_entries.json # 核心 jar 清单，每个条目含 source_path（zip 内路径）和 target_rel（目标相对路径）
+  └── _core/                  # 核心依赖
+      ├── meta/<uid>/<ver>.json   # 版本描述（BakaXL 启动必需）
+      ├── libraries/...           # MC client jar + loader + 第三方库
+      ├── assets/...              # assets index / objects / log_configs
+      └── natives/<uuid>/...      # 该实例专属的原生库
 
 导入时：
-  .minecraft/ → instances/<用户选择的名字>/.minecraft/
-  _core/*     → .BakaXL/minecraft/libraries/ 和 .BakaXL/minecraft/natives/ 和 .BakaXL/minecraft/assets/
+  .minecraft/ → instances/<名字>/.minecraft/
+  _core/*     → .BakaXL/minecraft/*
 """
 
 from __future__ import annotations
@@ -29,7 +33,6 @@ import os
 import platform
 import shutil
 import sys
-import uuid
 import zipfile
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -41,7 +44,7 @@ from typing import Callable, Optional
 # 常量
 # ---------------------------------------------------------------------------
 
-TOOL_VERSION = "1.0.0"
+TOOL_VERSION = "1.1.0"
 
 # 需要从实例 .minecraft/ 中排除的目录/文件（纯缓存、日志、进程锁）
 INSTANCE_EXCLUDES = {
@@ -52,8 +55,24 @@ INSTANCE_EXCLUDES = {
 # BakaXL 数据目录名（v4 开始统一叫 .BakaXL）
 BAKAXL_DIR_NAME = ".BakaXL"
 
-# meta 目录（存放各版本的 version.json）
+# 原版 meta 命名空间
 META_MC_DIR = "net.minecraft"
+
+# loader 类型 → meta 命名空间（版本号一律不硬编码，从实例元数据里读）
+LOADER_NAMESPACES: dict[str, tuple[str, ...]] = {
+    "forge": ("net.minecraftforge",),
+    "neoforge": ("net.neoforged",),
+    "fabric": ("net.fabricmc.fabric-loader",),
+    "quilt": ("org.quiltmc.quilt-loader",),
+}
+
+# loader 兜底收集时允许的库路径前缀（避免把无关目录当成 loader 库）
+LOADER_LIB_PREFIXES: dict[str, tuple[str, ...]] = {
+    "forge": ("net/minecraftforge/", "cpw/mods/", "de/oceanlabs/"),
+    "neoforge": ("net/neoforged/", "cpw/mods/"),
+    "fabric": ("net/fabricmc/",),
+    "quilt": ("org/quiltmc/",),
+}
 
 
 # ---------------------------------------------------------------------------
@@ -69,7 +88,7 @@ class BakaXLPaths:
     libraries: Path          # minecraft / libraries
     natives: Path            # minecraft / natives
     assets: Path             # minecraft / assets
-    meta: Path               # minecraft / meta
+    meta: Path                # minecraft / meta
 
     @classmethod
     def discover(cls) -> "BakaXLPaths":
@@ -85,19 +104,25 @@ class BakaXLPaths:
 
         for root in candidates:
             if (root / "minecraft" / "instances").exists():
-                mc = root / "minecraft"
-                return cls(
-                    root=root,
-                    minecraft=mc,
-                    instances=mc / "instances",
-                    libraries=mc / "libraries",
-                    natives=mc / "natives",
-                    assets=mc / "assets",
-                    meta=mc / "meta",
-                )
+                return cls.from_root(root)
         raise FileNotFoundError(
             "找不到 BakaXL 数据目录。请确认你已经安装并至少启动过一次 BakaXL v4，"
             f"或手动指定路径。已检查：{[str(c) for c in candidates]}"
+        )
+
+    @classmethod
+    def from_root(cls, root: Path) -> "BakaXLPaths":
+        """用一个已知的 .BakaXL 根目录构造路径集合（测试/手动指定时使用）"""
+        root = Path(root)
+        mc = root / "minecraft"
+        return cls(
+            root=root,
+            minecraft=mc,
+            instances=mc / "instances",
+            libraries=mc / "libraries",
+            natives=mc / "natives",
+            assets=mc / "assets",
+            meta=mc / "meta",
         )
 
 
@@ -110,66 +135,235 @@ class Instance:
     manifest: Optional[dict]    # manifest.json (CurseForge 格式，可能不存在)
     package_info: Optional[Path]  # package.info (BakaXL 内部标记)
     playtime_stats: Optional[Path]
+    package_info_data: Optional[dict] = None  # package.info 的已解析内容
+
+    # ----------------------------- 基础信息 -----------------------------
+
+    @property
+    def components(self) -> list[dict]:
+        """package.info 里声明的组件（net.minecraft + loader）"""
+        data = self.package_info_data
+        if not data:
+            return []
+        comps = data.get("components")
+        if isinstance(comps, list):
+            return [c for c in comps if isinstance(c, dict)]
+        return []
 
     @property
     def mc_version(self) -> Optional[str]:
-        """从 manifest.json 或 package.info 推断 MC 版本"""
+        """优先 components → manifest → package.info 顶层字段"""
+        for c in self.components:
+            if (c.get("uid") or "").lower() == META_MC_DIR:
+                ver = c.get("version")
+                if ver:
+                    return str(ver)
         if self.manifest and "minecraft" in self.manifest:
-            return self.manifest["minecraft"].get("version")
-        # fallback: 尝试从 package.info 读
-        pi_path = self.dir / "package.info"
-        if pi_path.exists():
-            try:
-                pi = json.loads(pi_path.read_text(encoding="utf-8"))
-                return pi.get("minecraftVersion") or pi.get("gameVersion")
-            except Exception:
-                return None
+            ver = self.manifest["minecraft"].get("version")
+            if ver:
+                return str(ver)
+        if self.package_info_data:
+            ver = (self.package_info_data.get("minecraftVersion")
+                   or self.package_info_data.get("gameVersion"))
+            if ver:
+                return str(ver)
         return None
 
     @property
-    def mod_loader(self) -> Optional[str]:
-        """返回 mod loader 类型（forge / fabric / quilt / 原版）"""
-        if self.manifest and "minecraft" in self.manifest:
-            loaders = self.manifest["minecraft"].get("modLoaders", [])
-            for ml in loaders:
-                lid = ml.get("id", "").lower()
-                if "forge" in lid:
-                    return "forge"
-                if "fabric" in lid:
-                    return "fabric"
-                if "quilt" in lid:
-                    return "quilt"
-                if "neoforge" in lid:
-                    return "neoforge"
-        # fallback: 看 mods/ 里有没有 loader 的 core jar
+    def _component_loader(self) -> Optional[tuple[str, Optional[str]]]:
+        for c in self.components:
+            uid = (c.get("uid") or "").lower()
+            if uid == META_MC_DIR:
+                continue
+            kind = _loader_kind_from_text(uid)
+            if kind:
+                ver = c.get("version")
+                return kind, (str(ver) if ver else None)
+        return None
+
+    @property
+    def _manifest_loader(self) -> Optional[tuple[str, Optional[str]]]:
+        if not self.manifest or "minecraft" not in self.manifest:
+            return None
+        loaders = self.manifest["minecraft"].get("modLoaders") or []
+        primary = None
+        for ml in loaders:
+            if ml.get("primary"):
+                primary = ml
+                break
+        if primary is None and loaders:
+            primary = loaders[0]
+        if not primary:
+            return None
+        lid = str(primary.get("id") or "")
+        kind = _loader_kind_from_text(lid)
+        if not kind:
+            return None
+        return kind, _version_from_loader_id(lid, kind)
+
+    @property
+    def _install_request_loader(self) -> Optional[tuple[str, Optional[str]]]:
+        data = self.package_info_data or {}
+        req = data.get("installRequest") or {}
+        loader = req.get("loader") or {}
+        kind = _loader_kind_from_text(str(loader.get("kind") or ""))
+        if not kind:
+            return None
+        ver = loader.get("version")
+        return kind, (str(ver) if ver else None)
+
+    @property
+    def _mods_loader(self) -> Optional[tuple[str, Optional[str]]]:
         mods_dir = self.minecraft_dir / "mods"
-        if mods_dir.exists():
-            for jar in mods_dir.glob("*fabric*loader*.jar"):
-                return "fabric"
-            for jar in mods_dir.glob("*quilt*loader*.jar"):
-                return "quilt"
-        return "vanilla"
+        if not mods_dir.is_dir():
+            return None
+        for jar in mods_dir.glob("*.jar"):
+            name = jar.name.lower()
+            if "quilt-loader" in name or "quilt_loader" in name:
+                return "quilt", None
+            if "fabric-loader" in name or "fabric_loader" in name:
+                return "fabric", None
+        return None
+
+    @property
+    def loader_kind_and_version(self) -> tuple[str, Optional[str]]:
+        """
+        loader 识别顺序：
+          package.info components → CurseForge manifest.modLoaders
+          → installRequest.loader → mods/ 里的 loader core jar → 原版
+        """
+        for hit in (self._component_loader, self._manifest_loader,
+                    self._install_request_loader, self._mods_loader):
+            if hit:
+                return hit
+        return "vanilla", None
+
+    @property
+    def mod_loader(self) -> str:
+        """返回 mod loader 类型（forge / neoforge / fabric / quilt / vanilla）"""
+        return self.loader_kind_and_version[0]
+
+    @property
+    def loader_version(self) -> Optional[str]:
+        """loader 版本号（如 forge 64.1.6 / fabric 0.15.3），原版为 None"""
+        return self.loader_kind_and_version[1]
 
     @property
     def loader_id(self) -> Optional[str]:
-        """完整 loader ID，如 forge-47.4.20"""
-        if self.manifest and "minecraft" in self.manifest:
-            loaders = self.manifest["minecraft"].get("modLoaders", [])
-            for ml in loaders:
-                if ml.get("primary"):
-                    return ml.get("id")
-        return None
+        """完整 loader ID，如 forge-47.4.20；原版为 None"""
+        kind, ver = self.loader_kind_and_version
+        if kind == "vanilla":
+            return None
+        return f"{kind}-{ver}" if ver else kind
 
 
 @dataclass
 class CoreFileEntry:
-    """一个需要打包的核心 jar / assets 文件"""
+    """一个需要打包的核心 jar / assets / meta 文件"""
     # 相对于 .BakaXL/minecraft/ 的目标路径（导入时要恢复到这里）
     target_rel: str
     # 在 zip 内部的路径
     zip_inner: str
     # 源文件路径（导出时读取）
     source_path: Optional[Path] = None
+
+
+@dataclass
+class CorePlan:
+    """核心依赖收集结果"""
+    entries: list[CoreFileEntry] = field(default_factory=list)
+    missing: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+    mc_version: Optional[str] = None
+    loader_type: str = "vanilla"
+    loader_version: Optional[str] = None
+    seen: set[str] = field(default_factory=set, repr=False)
+    _missing_set: set[str] = field(default_factory=set, repr=False)
+
+    def add_missing(self, text: str):
+        if text not in self._missing_set:
+            self._missing_set.add(text)
+            self.missing.append(text)
+
+    def add_warning(self, text: str):
+        if text not in self.warnings:
+            self.warnings.append(text)
+
+
+@dataclass
+class ExportResult:
+    """导出结果（GUI 用来展示缺失清单）"""
+    instance_files: int
+    core_files: int
+    complete: bool
+    missing: list[str]
+    warnings: list[str]
+
+
+@dataclass
+class ImportResult:
+    """导入 + 自检结果"""
+    name: str
+    instance_files: int
+    core_files: int
+    complete: bool
+    missing: list[str]
+    warnings: list[str]
+
+
+# ---------------------------------------------------------------------------
+# 小工具
+# ---------------------------------------------------------------------------
+
+def _read_json(path: Path) -> Optional[dict]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def _loader_kind_from_text(text: str) -> Optional[str]:
+    """从 uid / manifest loader id / installRequest.kind 中识别 loader 类型"""
+    t = (text or "").lower()
+    if not t:
+        return None
+    if "neoforge" in t or "neoforged" in t:
+        return "neoforge"
+    if "minecraftforge" in t or "forge" in t:
+        return "forge"
+    if "quilt" in t:
+        return "quilt"
+    if "fabric" in t:
+        return "fabric"
+    return None
+
+
+def _version_from_loader_id(loader_id: str, kind: str) -> Optional[str]:
+    """从 forge-47.4.20 / fabric-0.15.3 / net.minecraftforge:forge:1.20.1-47.4.20 提取版本"""
+    text = (loader_id or "").strip()
+    if ":" in text:
+        tail = text.rsplit(":", 1)[-1].strip()
+        if tail:
+            return tail
+    low = text.lower()
+    for token in (kind, kind + "loader", "minecraft" + kind):
+        idx = low.find(token)
+        if idx >= 0:
+            tail = text[idx + len(token):].lstrip("-_: ")
+            if tail:
+                return tail
+    return None
+
+
+def _dedup(items):
+    out = []
+    seen = set()
+    for it in items:
+        if it and it not in seen:
+            seen.add(it)
+            out.append(it)
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -195,10 +389,10 @@ def list_instances(bxl: BakaXLPaths) -> list[Instance]:
             name=d.name,
             dir=d,
             minecraft_dir=mc_dir,
-            manifest=json.loads(manifest_path.read_text(encoding="utf-8"))
-                if manifest_path.exists() else None,
+            manifest=_read_json(manifest_path) if manifest_path.exists() else None,
             package_info=package_info if package_info.exists() else None,
             playtime_stats=playtime if playtime.exists() else None,
+            package_info_data=_read_json(package_info) if package_info.exists() else None,
         ))
     return results
 
@@ -208,37 +402,32 @@ def list_instances(bxl: BakaXLPaths) -> list[Instance]:
 # ---------------------------------------------------------------------------
 
 def _is_current_os(rule: dict) -> bool:
-    """判断一条 download rule 是否适用于当前 Windows 系统"""
-    action = rule.get("action", "allow")
+    """判断一条 download rule 是否匹配当前 Windows 系统"""
     os_info = rule.get("os")
     if os_info:
-        name = os_info.get("name", "")
         if platform.system() != "Windows":
             return False
+        name = (os_info.get("name") or "").lower()
         if name not in ("windows", "win32", "win64"):
-            # allow on osx but we're on windows → 不适用
-            if action == "allow":
-                return False
-            # disallow on osx but we're on windows → 继续看 features
-        elif action == "disallow":
-            return False  # disallow on windows = 不适用
-    # features 规则（is_demo_user 之类），我们一律视为不匹配（导出时只拿静态文件）
+            return False
+    # features 规则（is_demo_user / has_custom_resolution 等），导出只拿静态文件
     if "features" in rule:
-        if action == "allow":
-            return False  # 需要特定 feature 才能用，导出时不拿
+        return False
     return True
 
 
 def _library_applies(lib: dict) -> bool:
     """判断一个 version.json 里的 library 条目适用于当前 Windows"""
-    rules = lib.get("rules", [])
+    rules = lib.get("rules")
     if not rules:
-        return True  # 无规则 → 全平台适用
+        return True
     allowed = False
     for r in rules:
-        if r.get("action") == "allow" and _is_current_os(r):
+        if not _is_current_os(r):
+            continue
+        if r.get("action", "allow") == "allow":
             allowed = True
-        if r.get("action") == "disallow" and _is_current_os(r):
+        else:
             return False
     return allowed
 
@@ -247,15 +436,13 @@ def _maven_to_jar_path(coord: str) -> str:
     """
     把 Maven 坐标转成 libraries/ 下的相对路径。
     格式：group:artifact:version[:classifier][@extension]
-    例如：
-      com.google.guava:guava:31.1-jre
-        → com/google/guava/guava/31.1-jre/guava-31.1-jre.jar
-      net.minecraftforge:fmlloader:1.20.1-47.4.20
-        → net/minecraftforge/fmlloader/1.20.1-47.4.20/fmlloader-1.20.1-47.4.20.jar
-      net.minecraftforge:mergetool:1.1.5:api
-        → net/minecraftforge/mergetool/1.1.5/mergetool-1.1.5-api.jar
     """
-    coord = coord.split("@")[0]  # 去掉 @zip 之类的后缀
+    coord = (coord or "").strip()
+    if not coord:
+        return ""
+    ext = "jar"
+    if "@" in coord:
+        coord, ext = coord.rsplit("@", 1)
     parts = coord.split(":")
     if len(parts) < 3:
         return ""
@@ -265,7 +452,7 @@ def _maven_to_jar_path(coord: str) -> str:
     jar_name = f"{artifact}-{version}"
     if classifier:
         jar_name += f"-{classifier}"
-    jar_name += ".jar"
+    jar_name += f".{ext or 'jar'}"
     return f"{group_path}/{artifact}/{version}/{jar_name}"
 
 
@@ -273,221 +460,287 @@ def _lib_to_target_rels(lib: dict) -> list[str]:
     """
     从 version.json 的一条 library 条目推断它在 libraries/ 下的相对路径列表。
     优先用 downloads.artifact.path，缺失则从 name（Maven 坐标）推断。
-    同时收集 natives-windows classifier。
+    同时收集 Windows natives classifier。
     """
     results: list[str] = []
+    downloads = lib.get("downloads") or {}
 
-    # artifact
-    artifact = lib.get("downloads", {}).get("artifact", {})
+    artifact = downloads.get("artifact") or {}
     if artifact.get("path"):
         results.append(artifact["path"])
     else:
-        # 从 Maven 坐标推断
-        name = lib.get("name", "")
-        inferred = _maven_to_jar_path(name)
+        inferred = _maven_to_jar_path(lib.get("name", ""))
         if inferred:
             results.append(inferred)
 
-    # natives-windows classifier
-    classifies = lib.get("downloads", {}).get("classifiers", {})
-    # 兼容 BakaXL 可能用的 classifies 拼写
-    if not classifies:
-        classifies = lib.get("downloads", {}).get("classifies", {})
-    native = classifies.get("natives-windows")
-    if native and native.get("path"):
-        results.append(native["path"])
+    if platform.system() == "Windows":
+        classifiers = downloads.get("classifiers") or downloads.get("classifies") or {}
+        natives_map = lib.get("natives") or {}
+        keys: list[str] = ["natives-windows"]
+        win_key = natives_map.get("windows")
+        if win_key:
+            keys.append(str(win_key).replace("${arch}", "64"))
+        for key in list(classifiers.keys()):
+            if str(key).startswith("natives-windows") and key not in keys:
+                keys.append(str(key))
+        for key in keys:
+            info = classifiers.get(key)
+            if isinstance(info, dict) and info.get("path"):
+                results.append(info["path"])
 
-    return results
+    return _dedup(results)
 
 
-def _find_loader_version_json(bxl: BakaXLPaths, mc_ver: str, loader_id: str, loader_type: str) -> Optional[Path]:
+def _find_version_json(
+    meta_root: Path,
+    namespaces: tuple[str, ...],
+    mc_ver: Optional[str],
+    loader_ver: Optional[str],
+) -> Optional[Path]:
     """
-    定位 loader 自己的 version.json。
-    Forge:   meta/net.minecraftforge/<loader_ver>.json
-    Fabric:  meta/net.fabricmc.fabric-loader/<ver>.json
-    Quilt:   meta/org.quiltmc.quilt-loader/<ver>.json
-    NeoForge: meta/net.neoforged/<ver>.json
+    在所有候选命名空间里定位 version.json。
+    先按精确文件名匹配，再退化为目录内扫描打分（不硬编码任何版本号）。
     """
-    if loader_type == "vanilla" or not loader_id:
-        return None
+    exact: list[Path] = []
+    for ns in namespaces:
+        ns_dir = meta_root / ns
+        names: list[str] = []
+        if loader_ver:
+            names.append(loader_ver)
+            if mc_ver and not loader_ver.lower().startswith(mc_ver.lower()):
+                names.append(f"{mc_ver}-{loader_ver}")
+            if mc_ver and loader_ver.lower().startswith(mc_ver.lower() + "-"):
+                names.append(loader_ver[len(mc_ver) + 1:])
+        elif mc_ver:
+            names.append(mc_ver)
+        for n in _dedup(names):
+            exact.append(ns_dir / f"{n}.json")
 
-    # loader_id 格式: "forge-47.4.20", "fabric-0.15.3", "neoforge-21.1.93"
-    parts = loader_id.split("-", 1)
-    loader_ver = parts[1] if len(parts) > 1 else loader_id
+    for p in exact:
+        if p.is_file():
+            return p
 
-    candidates: list[Path] = []
-
-    if loader_type == "forge":
-        forge_meta = bxl.meta / "net.minecraftforge"
-        if forge_meta.exists():
-            candidates.append(forge_meta / f"{loader_ver}.json")
-            # 也试试带 MC 前缀的
-            candidates.append(forge_meta / f"{mc_ver}-{loader_ver}.json")
-
-    elif loader_type == "fabric":
-        fabric_meta = bxl.meta / "net.fabricmc.fabric-loader"
-        if fabric_meta.exists():
-            candidates.append(fabric_meta / f"{loader_ver}.json")
-
-    elif loader_type == "quilt":
-        quilt_meta = bxl.meta / "org.quiltmc.quilt-loader"
-        if quilt_meta.exists():
-            candidates.append(quilt_meta / f"{loader_ver}.json")
-
-    elif loader_type == "neoforge":
-        neo_meta = bxl.meta / "net.neoforged"
-        if neo_meta.exists():
-            candidates.append(neo_meta / f"{loader_ver}.json")
-            candidates.append(neo_meta / f"{mc_ver}-{loader_ver}.json")
-
-    for c in candidates:
-        if c.exists():
-            return c
-    return None
-
-
-def _collect_version_json_recursive(
-    bxl: BakaXLPaths,
-    version_json_path: Path,
-    core_files: list[CoreFileEntry],
-    seen_targets: set[str],
-    visited: set[str],
-    report: Callable[[str], None],
-):
-    """
-    递归解析 version.json（含 inheritsFrom 链），收集所有 libraries jar。
-    """
-    resolved = str(version_json_path.resolve())
-    if resolved in visited:
-        return
-    visited.add(resolved)
-
-    if not version_json_path.exists():
-        report(f"  version.json 不存在: {version_json_path.name}")
-        return
-
-    try:
-        vj = json.loads(version_json_path.read_text(encoding="utf-8"))
-    except Exception as e:
-        report(f"  version.json 解析失败: {e}")
-        return
-
-    vj_id = vj.get("id", version_json_path.stem)
-    report(f"  解析 {vj_id} ({len(vj.get('libraries', []))} 条 libraries)...")
-
-    # 1. 收集 libraries 数组中的 jar
-    for lib in vj.get("libraries", []):
-        if not _library_applies(lib):
+    # 目录扫描兜底：按 id / inheritsFrom / 文件名里是否含版本号打分
+    best: Optional[Path] = None
+    best_score = 0
+    for ns in namespaces:
+        ns_dir = meta_root / ns
+        if not ns_dir.is_dir():
             continue
-        for rel in _lib_to_target_rels(lib):
-            _add_if_exists(bxl, core_files, seen_targets, "libraries/" + rel, lib.get("name", "?"))
+        for p in sorted(ns_dir.glob("*.json")):
+            vj = _read_json(p)
+            if vj is None:
+                continue
+            name = p.stem
+            vid = str(vj.get("id") or "")
+            inherits = str(vj.get("inheritsFrom") or "")
+            score = 0
+            if loader_ver:
+                lv = loader_ver.lower()
+                if name.lower() == lv:
+                    score += 6
+                elif lv in name.lower() or lv in vid.lower():
+                    score += 3
+            if mc_ver:
+                mv = mc_ver.lower()
+                if inherits.lower() == mv:
+                    score += 2
+                if name.lower().startswith(mv) or mv in vid.lower():
+                    score += 1
+            if score > best_score:
+                best, best_score = p, score
+    return best
 
-    # 2. MC client jar（只有原版 version.json 有 downloads.client）
-    client_dl = vj.get("downloads", {}).get("client")
-    if client_dl:
-        # 优先用 path 字段（如果有）
-        if client_dl.get("path"):
-            _add_if_exists(bxl, core_files, seen_targets,
-                           "libraries/" + client_dl["path"], "MC client jar")
-        else:
-            # 从磁盘扫描：libraries/com/mojang/minecraft/<ver>/minecraft-<ver>-client.jar
-            mc_ver = vj.get("id", "")
-            client_dir = bxl.libraries / "com" / "mojang" / "minecraft"
-            if client_dir.exists():
-                for ver_dir in client_dir.iterdir():
-                    if ver_dir.is_dir():
-                        for jar in ver_dir.glob("minecraft-*-client.jar"):
-                            rel = jar.relative_to(bxl.minecraft).as_posix()
-                            _add_if_exists(bxl, core_files, seen_targets, rel, f"MC client jar ({ver_dir.name})")
 
-    # 3. assets index json
-    asset_index = vj.get("assetIndex", {})
-    if asset_index.get("id"):
-        _add_if_exists(bxl, core_files, seen_targets,
-                       f"assets/indexes/{asset_index['id']}.json", "assets index")
-        # 同时收集 assets objects
-        _collect_assets_objects(bxl, asset_index["id"], core_files, seen_targets, report)
-
-    # 4. Forge 处理器产物（client slim/extra/srg jar）
-    _collect_forge_processor_outputs(bxl, core_files, seen_targets)
-
-    # 5. 递归处理 inheritsFrom
-    inherits = vj.get("inheritsFrom")
-    if inherits:
-        parent_path = bxl.meta / META_MC_DIR / f"{inherits}.json"
-        if parent_path.exists():
-            report(f"  继承自 {inherits}，继续解析...")
-            _collect_version_json_recursive(bxl, parent_path, core_files, seen_targets, visited, report)
+def _add_core_file(plan: CorePlan, bxl: BakaXLPaths, rel: str) -> bool:
+    """把 minecraft/<rel> 加入打包列表；不存在则记入缺失清单"""
+    rel = rel.replace("\\", "/")
+    if rel in plan.seen:
+        return True
+    full = bxl.minecraft / rel
+    if not full.is_file():
+        plan.add_missing(rel)
+        return False
+    plan.seen.add(rel)
+    plan.entries.append(CoreFileEntry(
+        target_rel=rel,
+        zip_inner="_core/" + rel,
+        source_path=full,
+    ))
+    return True
 
 
 def _collect_assets_objects(
     bxl: BakaXLPaths,
     index_id: str,
-    core_files: list[CoreFileEntry],
-    seen: set[str],
+    plan: CorePlan,
+    report: Callable[[str], None],
+):
+    """收集 assets/objects/ 下的资源文件，统计缺失数量"""
+    index_path = bxl.assets / "indexes" / f"{index_id}.json"
+    idx = _read_json(index_path) if index_path.exists() else None
+    if not idx:
+        return
+    objects = idx.get("objects") or {}
+    missing = 0
+    for name, info in objects.items():
+        h = str((info or {}).get("hash") or "")
+        if len(h) < 2:
+            continue
+        rel = f"assets/objects/{h[:2]}/{h}"
+        if not (bxl.minecraft / rel).is_file():
+            missing += 1
+        else:
+            _add_core_file(plan, bxl, rel)
+    if missing:
+        plan.add_missing(f"assets/objects（索引 {index_id}，缺失 {missing}/{len(objects)} 个对象）")
+    report(f"  assets objects: {len(objects) - missing}/{len(objects)} 个文件")
+
+
+def _collect_version_chain(
+    bxl: BakaXLPaths,
+    version_json_path: Path,
+    plan: CorePlan,
+    visited: set[str],
     report: Callable[[str], None],
 ):
     """
-    收集 assets/objects/ 下的资源文件。
-    先读 assets/indexes/<id>.json，按哈希表收集 assets/objects/<前两位>/<完整哈希>。
+    递归解析 version.json（含 inheritsFrom 链），收集：
+    meta 描述文件、libraries、MC client jar、assets、log_configs。
     """
-    index_path = bxl.assets / "indexes" / f"{index_id}.json"
-    if not index_path.exists():
-        report(f"  assets index 不存在: {index_id}.json")
+    try:
+        key = str(version_json_path.resolve())
+    except OSError:
+        key = str(version_json_path)
+    if key in visited:
+        return
+    visited.add(key)
+
+    if not version_json_path.is_file():
+        plan.add_missing(f"meta/{version_json_path.name}")
         return
 
     try:
-        idx = json.loads(index_path.read_text(encoding="utf-8"))
-    except Exception:
+        rel = version_json_path.relative_to(bxl.meta).as_posix()
+    except ValueError:
+        rel = version_json_path.name
+
+    # 1. 版本描述本身必须打包（BakaXL 启动时读它）
+    plan.seen.add(f"meta/{rel}")
+    plan.entries.append(CoreFileEntry(
+        target_rel=f"meta/{rel}",
+        zip_inner="_core/meta/" + rel,
+        source_path=version_json_path,
+    ))
+
+    vj = _read_json(version_json_path)
+    if vj is None:
+        plan.add_missing(f"meta/{rel}")
         return
 
-    objects = idx.get("objects", {})
-    count = 0
-    for name, info in objects.items():
-        h = info.get("hash", "")
-        if len(h) >= 2:
-            obj_path = bxl.assets / "objects" / h[:2] / h
-            if obj_path.exists():
-                rel = obj_path.relative_to(bxl.minecraft).as_posix()
-                _add_if_exists(bxl, core_files, seen, rel, f"asset: {name}")
-                count += 1
-    report(f"  assets objects: {count}/{len(objects)} 个文件")
+    vj_id = vj.get("id", version_json_path.stem)
+    report(f"  解析 {vj_id} ({len(vj.get('libraries') or [])} 条 libraries)...")
+
+    # 2. libraries（严格按当前平台规则过滤，避免跨平台/跨版本）
+    for lib in vj.get("libraries") or []:
+        if not isinstance(lib, dict) or not _library_applies(lib):
+            continue
+        for lib_rel in _lib_to_target_rels(lib):
+            _add_core_file(plan, bxl, "libraries/" + lib_rel)
+
+    # 3. MC client jar（仅原版 version.json 有 downloads.client）
+    client_dl = (vj.get("downloads") or {}).get("client")
+    if client_dl:
+        cid = str(vj.get("id") or "")
+        if cid:
+            _add_core_file(
+                plan, bxl,
+                f"libraries/com/mojang/minecraft/{cid}/minecraft-{cid}-client.jar",
+            )
+
+    # 4. assets index + objects
+    asset_index = vj.get("assetIndex") or {}
+    if asset_index.get("id"):
+        index_rel = f"assets/indexes/{asset_index['id']}.json"
+        if _add_core_file(plan, bxl, index_rel):
+            _collect_assets_objects(bxl, str(asset_index["id"]), plan, report)
+
+    # 5. log4j 配置（有的版本会引用；缺失只警告，不阻断）
+    log_file = ((vj.get("logging") or {}).get("client") or {}).get("file") or {}
+    if log_file.get("id"):
+        log_rel = f"assets/log_configs/{log_file['id']}"
+        if (bxl.minecraft / log_rel).is_file():
+            _add_core_file(plan, bxl, log_rel)
+        else:
+            plan.add_warning(f"日志配置未在本地找到（可忽略）: {log_rel}")
+
+    # 6. inheritsFrom → 原版 meta
+    inherits = vj.get("inheritsFrom")
+    if inherits:
+        parent = bxl.meta / META_MC_DIR / f"{inherits}.json"
+        if not parent.is_file():
+            plan.add_missing(f"meta/{META_MC_DIR}/{inherits}.json")
+        else:
+            report(f"  继承自 {inherits}，继续解析...")
+            _collect_version_chain(bxl, parent, plan, visited, report)
 
 
-def _collect_forge_processor_outputs(
+def _collect_loader_libs_fallback(
     bxl: BakaXLPaths,
-    core_files: list[CoreFileEntry],
-    seen: set[str],
+    plan: CorePlan,
+    loader_kind: str,
+    loader_ver: Optional[str],
+    mc_ver: Optional[str],
 ):
     """
-    收集 Forge 安装处理器生成的产物 jar。
-    这些在 libraries/net/minecraft/client/<mcver>-<timestamp>/ 下：
-      client-*-slim.jar, client-*-extra.jar, client-*-srg.jar
+    loader 的 meta json 丢失时的兜底：按版本号目录精确扫描 loader 库。
+    只接受路径段等于 loader 版本 / MC-版本 组合的文件，避免误收其他版本。
     """
-    client_base = bxl.libraries / "net" / "minecraft" / "client"
-    if not client_base.exists():
-        return
-    for ver_dir in client_base.iterdir():
-        if not ver_dir.is_dir():
+    if not loader_ver or not bxl.libraries.is_dir():
+        return 0
+    targets = {loader_ver.lower(), f"{mc_ver}-{loader_ver}".lower()} if mc_ver else {loader_ver.lower()}
+    prefixes = LOADER_LIB_PREFIXES.get(loader_kind, ())
+    found = 0
+    for jar in bxl.libraries.rglob("*.jar"):
+        rel = jar.relative_to(bxl.minecraft).as_posix()
+        if prefixes and not any(rel.startswith(p) for p in prefixes):
             continue
-        for jar in ver_dir.glob("client-*.jar"):
-            rel = jar.relative_to(bxl.minecraft).as_posix()
-            _add_if_exists(bxl, core_files, seen, rel, f"Forge processor: {jar.name}")
+        segments = {s.lower() for s in rel.split("/")}
+        if not (segments & targets):
+            continue
+        if _add_core_file(plan, bxl, rel):
+            found += 1
+    return found
+
+
+def _collect_natives(bxl: BakaXLPaths, instance: Instance, plan: CorePlan):
+    """优先收集实例专属 natives/<uuid>/；找不到则由 BakaXL 首次启动时解压"""
+    candidates: list[Path] = []
+    uuid = str((instance.package_info_data or {}).get("uuid") or "").strip()
+    if uuid:
+        candidates.append(bxl.natives / uuid)
+    if instance.mc_version:
+        candidates.append(bxl.natives / str(instance.mc_version))
+    for d in candidates:
+        if not d.is_dir():
+            continue
+        for f in sorted(d.rglob("*")):
+            if not f.is_file():
+                continue
+            rel = f.relative_to(bxl.minecraft).as_posix()
+            _add_core_file(plan, bxl, rel)
+        return
+    plan.add_warning("未找到该实例的 natives 目录；目标机首次启动时 BakaXL 会自动解压原生库")
 
 
 def collect_core_files(
     bxl: BakaXLPaths,
     instance: Instance,
     progress: Optional[Callable[[int, int, str], None]] = None,
-) -> list[CoreFileEntry]:
+) -> CorePlan:
     """
-    从 instance 的 MC 版本 + loader 信息出发，精准收集所有需要打包的核心文件。
-
-    策略：
-    1. 找到 loader 的 version.json（如果有），递归解析 inheritsFrom 链
-    2. 如果没有 loader，直接解析 MC 原版的 version.json
-    3. 每条 library 从 Maven 坐标推断 jar 路径
-    4. 收集 MC client jar、assets index + objects、Forge 处理器产物
+    从实例的 components / manifest / 目录信息出发，收集全部核心文件。
+    失败项写入 plan.missing，供 GUI 红字展示；导出仍会生成 zip。
     """
     steps: list[str] = []
 
@@ -496,157 +749,81 @@ def collect_core_files(
         if progress:
             progress(len(steps), len(steps), msg)
 
-    core_files: list[CoreFileEntry] = []
-    seen_targets: set[str] = set()
+    plan = CorePlan()
     visited: set[str] = set()
 
-    # ---------- 1. 确定 MC 版本 ----------
+    # ---------- 1. MC 版本 ----------
     mc_ver = instance.mc_version
+    plan.mc_version = mc_ver
     if not mc_ver:
-        _report(f"实例 {instance.name} 无 manifest.json，尝试扫描推断版本...")
-        if (bxl.meta / META_MC_DIR).exists():
-            versions = sorted(p.stem for p in (bxl.meta / META_MC_DIR).iterdir() if p.suffix == ".json")
-            if versions:
-                mc_ver = versions[-1]
-
-    if not mc_ver:
+        plan.add_missing("无法确定 MC 版本（package.info / manifest.json 均无版本信息）")
         _report("无法确定 MC 版本，跳过核心打包")
-        return core_files
+        return plan
 
-    # ---------- 2. 定位入口 version.json ----------
-    loader_id = instance.loader_id
-    loader_type = instance.mod_loader
+    # ---------- 2. loader 类型/版本 ----------
+    loader_kind, loader_ver = instance.loader_kind_and_version
+    # 目录兜底：仅在实例完全没有 loader 元数据时才看 meta 命名空间，
+    # 避免原版实例被同一 .BakaXL 里其他实例的 forge/fabric meta 污染。
+    has_loader_metadata = bool(instance.components) or bool(instance.manifest)
+    install_loader = ((instance.package_info_data or {}).get("installRequest") or {}).get("loader")
+    if install_loader:
+        has_loader_metadata = True
+    if loader_kind == "vanilla" and not has_loader_metadata and bxl.meta.is_dir():
+        for kind, namespaces in LOADER_NAMESPACES.items():
+            for ns in namespaces:
+                ns_dir = bxl.meta / ns
+                if ns_dir.is_dir() and any(ns_dir.glob("*.json")):
+                    loader_kind = kind
+                    plan.add_warning(f"实例元数据未声明 loader，按 meta/{ns}/ 推断为 {kind}")
+                    break
+            if loader_kind != "vanilla":
+                break
 
-    # 优先从 loader 的 version.json 开始（它会 inheritsFrom MC 原版）
-    entry_json = None
-    if loader_type != "vanilla" and loader_id:
-        entry_json = _find_loader_version_json(bxl, mc_ver, loader_id, loader_type)
+    plan.loader_type = loader_kind
+    plan.loader_version = loader_ver
+
+    # ---------- 3. 定位入口 version.json ----------
+    entry_json: Optional[Path] = None
+    if loader_kind != "vanilla":
+        namespaces = LOADER_NAMESPACES[loader_kind]
+        entry_json = _find_version_json(bxl.meta, namespaces, mc_ver, loader_ver)
         if entry_json:
-            _report(f"找到 {loader_type} version.json: {entry_json.name}")
+            _report(f"找到 {loader_kind} version.json: {entry_json.name}")
+        else:
+            ns_desc = "/".join(namespaces)
+            expected = f"meta/{ns_desc}/{loader_ver or '<loader版本>'}.json"
+            plan.add_missing(expected)
+            plan.add_warning(f"{loader_kind} 的 meta version.json 缺失，核心依赖无法完整解析")
+            found = _collect_loader_libs_fallback(bxl, plan, loader_kind, loader_ver, mc_ver)
+            if found:
+                plan.add_warning(f"{loader_kind} meta 缺失，已按版本目录兜底打包 {found} 个库文件")
 
-    # 没有 loader 或找不到 loader json，直接用 MC 原版
-    if not entry_json:
-        entry_json = bxl.meta / META_MC_DIR / f"{mc_ver}.json"
+    if entry_json is None:
+        vanilla_json = _find_version_json(bxl.meta, (META_MC_DIR,), mc_ver, None)
+        if vanilla_json is None:
+            plan.add_missing(f"meta/{META_MC_DIR}/{mc_ver}.json")
+            _report("原版 version.json 也不存在，跳过依赖解析")
+            _collect_natives(bxl, instance, plan)
+            return plan
+        entry_json = vanilla_json
 
-    if not entry_json.exists():
-        _report(f"version.json 不存在: {entry_json}")
-        return core_files
+    # ---------- 4. 递归收集 ----------
+    _report(f"开始解析依赖链（MC {mc_ver}, loader={loader_kind}）...")
+    _collect_version_chain(bxl, entry_json, plan, visited, _report)
 
-    # ---------- 3. 递归收集 ----------
-    _report(f"开始解析依赖链（MC {mc_ver}, loader={loader_type}）...")
-    _collect_version_json_recursive(bxl, entry_json, core_files, seen_targets, visited, _report)
+    # ---------- 5. natives ----------
+    _collect_natives(bxl, instance, plan)
 
-    # ---------- 4. 额外兜底：扫描 natives 目录 ----------
-    natives_dir = bxl.natives
-    if natives_dir.exists():
-        for dll in natives_dir.rglob("*.dll"):
-            rel = dll.relative_to(bxl.minecraft).as_posix()
-            _add_if_exists(bxl, core_files, seen_targets, rel, f"native: {dll.name}")
-
-    _report(f"核心文件总计 {len(core_files)} 个")
-    return core_files
-
-
-def _add_if_exists(
-    bxl: BakaXLPaths,
-    core_files: list[CoreFileEntry],
-    seen: set[str],
-    target_rel: str,  # 相对于 .BakaXL/minecraft/
-    desc: str = "",
-):
-    """如果文件存在且未重复，加入收集列表"""
-    if target_rel in seen:
-        return
-    seen.add(target_rel)
-    full_path = bxl.minecraft / target_rel
-    if not full_path.exists():
-        return
-    zip_inner = "_core/" + target_rel.replace("\\", "/")
-    core_files.append(CoreFileEntry(
-        target_rel=target_rel,
-        zip_inner=zip_inner,
-        source_path=full_path,
-    ))
+    _report(f"核心文件总计 {len(plan.entries)} 个，缺失 {len(plan.missing)} 项")
+    return plan
 
 
 # ---------------------------------------------------------------------------
 # 导出
 # ---------------------------------------------------------------------------
 
-def export_instance(
-    instance: Instance,
-    output_zip: Path,
-    bxl: BakaXLPaths,
-    progress: Optional[Callable[[int, int, str], None]] = None,
-    progress_core: Optional[Callable[[int, int, str], None]] = None,
-) -> tuple[int, int]:
-    """
-    导出一个实例到 zip。
-
-    返回 (实例独有文件数, 核心文件数)
-    """
-    total_inst = _count_instance_files(instance)
-    core_files = collect_core_files(bxl, instance, progress_core)
-
-    with zipfile.ZipFile(output_zip, "w", zipfile.ZIP_DEFLATED) as zf:
-        # --- 1. 打包实例独有文件 ---
-        idx = 0
-        for file_path in _iter_instance_files(instance):
-            idx += 1
-            # zip 内相对路径（从 instance.dir 起算）
-            arcname = file_path.relative_to(instance.dir).as_posix()
-            zf.write(file_path, arcname)
-            if progress:
-                progress(idx, total_inst + len(core_files),
-                         f"实例文件 {idx}/{total_inst}: {arcname}")
-
-        # --- 1b. 打包实例根目录元数据（manifest.json / package.info / playtime-stats.json） ---
-        for meta_name in ("manifest.json", "package.info", "playtime-stats.json"):
-            meta_path = instance.dir / meta_name
-            if meta_path.exists():
-                zf.write(meta_path, meta_name)
-                if progress:
-                    progress(min(idx + 1, total_inst), total_inst + len(core_files),
-                             f"实例元数据: {meta_name}")
-
-        # --- 2. 打包核心文件 ---
-        for jdx, entry in enumerate(core_files):
-            if entry.source_path and entry.source_path.exists():
-                zf.write(entry.source_path, entry.zip_inner)
-                if progress:
-                    progress(total_inst + jdx + 1, total_inst + len(core_files),
-                             f"核心文件 {jdx + 1}/{len(core_files)}: {entry.target_rel}")
-
-        # --- 3. 写 _manifest.json ---
-        manifest = {
-            "tool": "BakaXL Instance Migrator",
-            "toolVersion": TOOL_VERSION,
-            "exportedAt": datetime.now(timezone.utc).isoformat(),
-            "instanceName": instance.name,
-            "mcVersion": instance.mc_version,
-            "loaderType": instance.mod_loader,
-            "loaderId": instance.loader_id,
-            "coreFileCount": len(core_files),
-            "instanceFileCount": total_inst,
-            "bxlRoot": str(bxl.root),
-            "coreEntries": [
-                {"zip": e.zip_inner, "target": e.target_rel}
-                for e in core_files
-            ],
-        }
-        zf.writestr("_manifest.json", json.dumps(manifest, indent=2, ensure_ascii=False))
-
-    return total_inst, len(core_files)
-
-
 def _count_instance_files(instance: Instance) -> int:
-    mc = instance.minecraft_dir
-    if not mc.exists():
-        return 0
-    n = 0
-    for p in _iter_instance_files(instance):
-        n += 1
-    # 加上 dir 根下的文件（manifest.json, package.info, playtime-stats.json）
+    n = sum(1 for _ in _iter_instance_files(instance))
     for name in ("manifest.json", "package.info", "playtime-stats.json"):
         if (instance.dir / name).exists():
             n += 1
@@ -669,6 +846,88 @@ def _iter_instance_files(instance: Instance):
             yield Path(root) / fname
 
 
+def export_instance(
+    instance: Instance,
+    output_zip: Path,
+    bxl: BakaXLPaths,
+    progress: Optional[Callable[[int, int, str], None]] = None,
+    progress_core: Optional[Callable[[int, int, str], None]] = None,
+) -> ExportResult:
+    """
+    导出一个实例到 zip。缺失文件不会中断导出，而是写入 _manifest.json 的 missing。
+    """
+    total_inst = _count_instance_files(instance)
+    plan = collect_core_files(bxl, instance, progress_core)
+    core_total = len(plan.entries) + 2  # + _manifest.json + 可能新增缺失
+
+    missing = list(plan.missing)
+    warnings = list(plan.warnings)
+
+    with zipfile.ZipFile(output_zip, "w", zipfile.ZIP_DEFLATED) as zf:
+        # --- 1. 实例独有文件 ---
+        idx = 0
+        for file_path in _iter_instance_files(instance):
+            idx += 1
+            arcname = file_path.relative_to(instance.dir).as_posix()
+            zf.write(file_path, arcname)
+            if progress:
+                progress(idx, total_inst + core_total,
+                         f"实例文件 {idx}/{total_inst}: {arcname}")
+
+        # --- 2. 实例根目录元数据 ---
+        for meta_name in ("manifest.json", "package.info", "playtime-stats.json"):
+            meta_path = instance.dir / meta_name
+            if meta_path.exists():
+                zf.write(meta_path, meta_name)
+                if progress:
+                    progress(idx + 1, total_inst + core_total, f"实例元数据: {meta_name}")
+
+        # --- 3. 核心文件 + meta 描述 ---
+        for jdx, entry in enumerate(plan.entries):
+            if entry.source_path and entry.source_path.is_file():
+                zf.write(entry.source_path, entry.zip_inner)
+            else:
+                # 收集后被删/被锁：降级为缺失，不中断
+                if entry.target_rel not in missing:
+                    missing.append(entry.target_rel)
+            if progress:
+                progress(total_inst + jdx + 1, total_inst + core_total,
+                         f"核心文件 {jdx + 1}/{len(plan.entries)}: {entry.target_rel}")
+
+        # --- 4. _manifest.json ---
+        complete = not missing
+        manifest = {
+            "tool": "BakaXL Instance Migrator",
+            "toolVersion": TOOL_VERSION,
+            "exportedAt": datetime.now(timezone.utc).isoformat(),
+            "instanceName": instance.name,
+            "mcVersion": instance.mc_version,
+            "loaderType": instance.mod_loader,
+            "loaderId": instance.loader_id,
+            "loaderVersion": instance.loader_version,
+            "components": instance.components,
+            "complete": complete,
+            "missing": missing,
+            "warnings": warnings,
+            "coreFileCount": len(plan.entries),
+            "instanceFileCount": total_inst,
+            "bxlRoot": str(bxl.root),
+            "coreEntries": [
+                {"zip": e.zip_inner, "target": e.target_rel}
+                for e in plan.entries
+            ],
+        }
+        zf.writestr("_manifest.json", json.dumps(manifest, indent=2, ensure_ascii=False))
+
+    return ExportResult(
+        instance_files=total_inst,
+        core_files=len(plan.entries),
+        complete=not missing,
+        missing=missing,
+        warnings=warnings,
+    )
+
+
 # ---------------------------------------------------------------------------
 # 导入
 # ---------------------------------------------------------------------------
@@ -680,6 +939,59 @@ class ImportConflict(Exception):
         self.existing_dir = existing_dir
 
 
+def _check_imported_instance(bxl: BakaXLPaths, inst_dir: Path) -> tuple[bool, list[str], list[str]]:
+    """
+    导入后的自检：校验 components 的 meta 与核心 libraries 是否存在，
+    并把 package.info 的 installState 回写为 installed / incomplete。
+    """
+    mc_dir = inst_dir / ".minecraft"
+    pi_path = inst_dir / "package.info"
+    pi_data = _read_json(pi_path) if pi_path.exists() else None
+    manifest_path = inst_dir / "manifest.json"
+
+    inst = Instance(
+        name=inst_dir.name,
+        dir=inst_dir,
+        minecraft_dir=mc_dir,
+        manifest=_read_json(manifest_path) if manifest_path.exists() else None,
+        package_info=pi_path if pi_path.exists() else None,
+        playtime_stats=None,
+        package_info_data=pi_data,
+    )
+
+    plan = collect_core_files(bxl, inst, None)
+    missing = list(plan.missing)
+
+    # components 逐项校验 meta 描述是否存在
+    for comp in inst.components:
+        uid = str(comp.get("uid") or "")
+        ver = str(comp.get("version") or "")
+        if not uid or not ver:
+            continue
+        ns_dir = bxl.meta / uid
+        ok = (ns_dir / f"{ver}.json").is_file()
+        if not ok and ns_dir.is_dir():
+            ok = any(ver in p.stem for p in ns_dir.glob("*.json"))
+        if not ok:
+            entry = f"meta/{uid}/{ver}.json"
+            if entry not in missing:
+                missing.append(entry)
+
+    complete = not missing
+
+    if pi_data is not None:
+        pi_data["installState"] = "installed" if complete else "incomplete"
+        try:
+            pi_path.write_text(
+                json.dumps(pi_data, indent=2, ensure_ascii=False),
+                encoding="utf-8",
+            )
+        except Exception:
+            pass
+
+    return complete, missing, list(plan.warnings)
+
+
 def import_instance(
     zip_path: Path,
     target_name: Optional[str],
@@ -687,46 +999,42 @@ def import_instance(
     conflict_action: str = "ask",  # "overwrite" | "rename" | "skip"
     renamed_name: Optional[str] = None,
     progress: Optional[Callable[[int, int, str], None]] = None,
-) -> tuple[str, int, int]:
+) -> ImportResult:
     """
-    从 zip 导入实例。
+    从 zip 导入实例，并做完整性自检。
 
     :param target_name: 导入后的实例名。None = 用 zip 里 _manifest.json 的 instanceName
     :param conflict_action: 若同名已存在怎么处理
     :param renamed_name: conflict_action=rename 时使用的名字
-    :return: (最终实例名, 实例文件数, 核心文件数)
     """
-    # --- 1. 读取 zip 元数据 ---
     with zipfile.ZipFile(zip_path, "r") as zf:
         manifest = None
         if "_manifest.json" in zf.namelist():
-            manifest = json.loads(zf.read("_manifest.json").decode("utf-8"))
+            try:
+                manifest = json.loads(zf.read("_manifest.json").decode("utf-8"))
+            except Exception:
+                manifest = None
 
         effective_name = target_name or (manifest.get("instanceName") if manifest else None)
         if not effective_name:
-            # 用 zip 文件名去后缀
             effective_name = zip_path.stem
 
-        # --- 2. 冲突检查 ---
+        # --- 冲突检查 ---
         target_dir = bxl.instances / effective_name
         if target_dir.exists():
-            if conflict_action == "ask":
-                raise ImportConflict(effective_name, target_dir)
-            if conflict_action == "skip":
+            if conflict_action in ("ask", "skip"):
                 raise ImportConflict(effective_name, target_dir)
             if conflict_action == "overwrite":
                 shutil.rmtree(target_dir)
             elif conflict_action == "rename":
                 effective_name = renamed_name or f"{effective_name}_导入"
                 target_dir = bxl.instances / effective_name
-                # 如果还是冲突，加数字后缀
                 counter = 1
                 while target_dir.exists():
                     counter += 1
                     target_dir = bxl.instances / f"{effective_name}_{counter}"
+                effective_name = target_dir.name
 
-        # --- 3. 解压实例文件到 instances/<name>/ ---
-        # zip 里的文件结构：.minecraft/xxx、manifest.json、_manifest.json、_core/xxx
         total = len(zf.namelist())
         inst_count = 0
         core_count = 0
@@ -738,10 +1046,9 @@ def import_instance(
             if arcname.endswith("/"):
                 continue  # 跳过目录条目
 
-            # 实例文件 → instances/<name>/
             if arcname.startswith("_core/"):
-                # 核心文件 → .BakaXL/minecraft/<target_rel>
-                target_rel = arcname[len("_core/"):]  # 去掉 _core/ 前缀
+                # 核心文件 / meta → .BakaXL/minecraft/<target_rel>
+                target_rel = arcname[len("_core/"):]
                 dest = bxl.minecraft / target_rel
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 with zf.open(info) as src, open(dest, "wb") as dst:
@@ -758,7 +1065,17 @@ def import_instance(
                 if progress:
                     progress(idx + 1, total, f"实例恢复 {inst_count}: {arcname}")
 
-    return effective_name, inst_count, core_count
+    # --- 导入后自检 + 回写 installState ---
+    complete, missing, warnings = _check_imported_instance(bxl, target_dir)
+
+    return ImportResult(
+        name=effective_name,
+        instance_files=inst_count,
+        core_files=core_count,
+        complete=complete,
+        missing=missing,
+        warnings=warnings,
+    )
 
 
 # ---------------------------------------------------------------------------
