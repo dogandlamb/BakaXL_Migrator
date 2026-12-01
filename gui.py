@@ -23,7 +23,7 @@ from bakaxl_tool import (
 
 APP_TITLE = "BakaXL 实例迁移工具"
 AUTHOR = "dogandlamb"
-BUILD_DATE = "2026.11.30"
+BUILD_DATE = "2026.12.01"
 
 README_TEXT = """(●ˇ∀ˇ●)，你竟然点开了！
 我也不知道这个工具会发展成什么 (ˉ▽ˉ；)...
@@ -46,17 +46,13 @@ README_TEXT = """(●ˇ∀ˇ●)，你竟然点开了！
 ┭┮﹏┭┮，似乎导入后无法启动游戏，已解决此问题
 
 2026.11.30  V1.1.0
-- 重写核心解析：forge / neoforge / fabric / quilt 统一读 meta version.json，不再硬编码版本
-- 导出时一并打包 meta/<loader>/<版本>.json，目标机无需联网补文件
-- 非原版实例也能正确识别 loader（读取 package.info 的 components）
-- 严格按当前 MC 版本收集依赖，不再混入其他版本的 client-srg/slim/extra
-- 缺少核心文件时仍会生成 zip，但会列出缺失清单，导入后 installState 标记为 incomplete
-- 导入后自动自检（components / meta / libraries）
+增强鲁棒性，你以为只能导入forge？？？
 
 2026.11.30  V1.1.1
-- 修复 1.12 等旧版本导出缺少 lwjgl/jinput/text2speech natives 的问题
-- 本地缺文件但 meta 有官方 URL 时，导出直接下载进 zip，不修改源机 BakaXL
-- 同步补齐旧版本 log4j 配置；下载失败仍按缺失清单提示
+最强的版本隔离，隔离导入
+
+2026.12.01  V1.1.2
+1.12实例竟然不在列表显示
 """
 
 

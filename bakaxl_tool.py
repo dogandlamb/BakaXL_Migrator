@@ -32,8 +32,11 @@ import hashlib
 import json
 import os
 import platform
+import re
 import shutil
+import subprocess
 import sys
+import tempfile
 import urllib.request
 import zipfile
 from dataclasses import dataclass, field
@@ -46,7 +49,7 @@ from typing import Callable, Optional
 # 常量
 # ---------------------------------------------------------------------------
 
-TOOL_VERSION = "1.1.1"
+TOOL_VERSION = "1.1.2"
 
 # 需要从实例 .minecraft/ 中排除的目录/文件（纯缓存、日志、进程锁）
 INSTANCE_EXCLUDES = {
@@ -286,7 +289,19 @@ class CorePlan:
     loader_type: str = "vanilla"
     loader_version: Optional[str] = None
     seen: set[str] = field(default_factory=set, repr=False)
+    temp_dirs: list[Path] = field(default_factory=list, repr=False)
     _missing_set: set[str] = field(default_factory=set, repr=False)
+
+    def cleanup(self):
+        """清理导出阶段生成的临时 Forge processor 文件。"""
+        while self.temp_dirs:
+            shutil.rmtree(self.temp_dirs.pop(), ignore_errors=True)
+
+    def __del__(self):
+        try:
+            self.cleanup()
+        except Exception:
+            pass
 
     def add_missing(self, text: str):
         if text not in self._missing_set:
@@ -578,6 +593,7 @@ def _add_core_file(
     download: Optional[dict] = None,
     allow_download: bool = False,
     optional: bool = False,
+    source_path: Optional[Path] = None,
 ) -> bool:
     """把 minecraft/<rel> 加入打包列表；不存在则记入缺失清单。
 
@@ -587,7 +603,7 @@ def _add_core_file(
     rel = rel.replace("\\", "/")
     if rel in plan.seen:
         return True
-    full = bxl.minecraft / rel
+    full = source_path if source_path is not None else bxl.minecraft / rel
     if full.is_file():
         source: Optional[Path] = full
         download_url = None
@@ -609,6 +625,182 @@ def _add_core_file(
         optional=optional,
     ))
     return True
+
+
+def _probe_url(url: str, timeout: int = 15) -> int:
+    """HEAD 探测 URL 可用性，返回 HTTP 状态码；网络异常返回 -1。"""
+    req = urllib.request.Request(
+        url,
+        method="HEAD",
+        headers={"User-Agent": f"BakaXL-Instance-Migrator/{TOOL_VERSION}"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status
+    except Exception as exc:  # 含 HTTPError（有 .code）与网络/超时异常
+        code = getattr(exc, "code", None)
+        return code if isinstance(code, int) else -1
+
+
+def _find_processor_java(bxl: BakaXLPaths) -> Path:
+    """查找可运行 Forge installer 的 Java 17+，优先使用 Java 17。"""
+    executable = "java.exe" if os.name == "nt" else "java"
+    candidates: list[Path] = []
+    system_java = shutil.which("java")
+    if system_java:
+        candidates.append(Path(system_java))
+    java_root = bxl.root / "java"
+    if java_root.is_dir():
+        candidates.extend(sorted(java_root.rglob(executable)))
+
+    compatible: list[tuple[int, Path]] = []
+    seen: set[str] = set()
+    for candidate in candidates:
+        key = str(candidate).lower()
+        if key in seen or not candidate.is_file():
+            continue
+        seen.add(key)
+        try:
+            proc = subprocess.run(
+                [str(candidate), "-version"],
+                capture_output=True, text=True, errors="replace", timeout=10,
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+            )
+        except (OSError, subprocess.SubprocessError):
+            continue
+        match = re.search(r'version\s+"(?:1\.)?(\d+)', proc.stdout + proc.stderr)
+        if not match:
+            continue
+        major = int(match.group(1))
+        if major >= 17:
+            compatible.append((major, candidate))
+
+    if not compatible:
+        raise RuntimeError("未找到 Java 17+，无法运行 Forge installer；请先在 BakaXL 中安装 Java 17")
+    compatible.sort(key=lambda item: (item[0] != 17, item[0], str(item[1])))
+    return compatible[0][1]
+
+
+def _run_forge_processor(
+    bxl: BakaXLPaths,
+    mc_ver: str,
+    loader_ver: str,
+    report: Callable[[str], None],
+) -> Path:
+    """在独立临时目录运行 Forge installer，绝不写入源机 BakaXL 数据。"""
+    java = _find_processor_java(bxl)
+    mc_ld = f"{mc_ver}-{loader_ver}"
+    url = (
+        "https://maven.minecraftforge.net/net/minecraftforge/forge/"
+        f"{mc_ld}/forge-{mc_ld}-installer.jar"
+    )
+    temp_root = Path(tempfile.mkdtemp(prefix="bakaxl-forge-processor-"))
+    try:
+        report(f"下载 Forge installer（{mc_ld}）...")
+        entry = CoreFileEntry(target_rel="", zip_inner="", download_url=url)
+        installer = temp_root / "forge-installer.jar"
+        installer.write_bytes(_download_core_entry(entry))
+        if not zipfile.is_zipfile(installer):
+            raise RuntimeError("下载的 Forge installer 不是有效 jar 文件")
+
+        client_dir = temp_root / "client"
+        client_dir.mkdir()
+        # 无 launcher profile 时官方 installer 会拒绝执行 --installClient。
+        (client_dir / "launcher_profiles.json").write_text(
+            json.dumps({"profiles": {}, "settings": {}, "version": 3}),
+            encoding="utf-8",
+        )
+        report(f"运行 Forge processor 生成反混淆产物（Java: {java}）...")
+        proc = subprocess.run(
+            [str(java), "-jar", str(installer), "--installClient", str(client_dir)],
+            cwd=str(client_dir), stdin=subprocess.DEVNULL,
+            capture_output=True, text=True, errors="replace", timeout=900,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        )
+        if proc.returncode != 0:
+            output = (proc.stdout + "\n" + proc.stderr).strip()
+            raise RuntimeError(f"Forge installer 退出码 {proc.returncode}: {output[-1500:]}")
+        return temp_root
+    except Exception:
+        shutil.rmtree(temp_root, ignore_errors=True)
+        raise
+
+
+def _collect_forge_processor_files(
+    bxl: BakaXLPaths,
+    entry_json: Path,
+    plan: CorePlan,
+    mc_ver: str,
+    loader_ver: Optional[str],
+    allow_downloads: bool,
+    report: Callable[[str], None],
+) -> None:
+    """收集 Forge installer 生成的 client 反混淆产物和 mcp_config。"""
+    mcp_ver: Optional[str] = None
+    vj = _read_json(entry_json) or {}
+    game_args = (vj.get("arguments") or {}).get("game") or []
+    for idx, arg in enumerate(game_args[:-1]):
+        if arg == "--fml.mcpVersion":
+            mcp_ver = str(game_args[idx + 1])
+            break
+
+    if not mcp_ver or not loader_ver:
+        # 旧版 Forge 没有这组产物；保留目录兜底收集逻辑。
+        client_lib = bxl.libraries / "net" / "minecraft" / "client"
+        if client_lib.is_dir():
+            for jar in sorted(client_lib.rglob("*.jar")):
+                if jar.parent.name.startswith(f"{mc_ver}-"):
+                    rel = jar.relative_to(bxl.minecraft).as_posix()
+                    _add_core_file(plan, bxl, rel)
+                    report(f"收集反混淆 jar: {jar.name}")
+        return
+
+    versioned = f"{mc_ver}-{mcp_ver}"
+    client_base = f"libraries/net/minecraft/client/{versioned}/client-{versioned}"
+    mcp_base = f"libraries/de/oceanlabs/mcp/mcp_config/{versioned}/mcp_config-{versioned}"
+    required = [
+        f"{client_base}-srg.jar",
+        f"{client_base}-slim.jar",
+        f"{client_base}-extra.jar",
+        f"{mcp_base}.zip",
+        f"{mcp_base}-mappings.txt",
+    ]
+
+    missing: list[str] = []
+    for rel in required:
+        if rel in plan.seen:
+            continue
+        if (bxl.minecraft / rel).is_file():
+            _add_core_file(plan, bxl, rel)
+            report(f"收集 Forge processor 产物: {Path(rel).name}")
+        else:
+            missing.append(rel)
+    if not missing:
+        return
+
+    if not allow_downloads:
+        for rel in missing:
+            plan.add_missing(rel)
+        return
+
+    report(f"源机缺少 {len(missing)} 个 Forge processor 产物，准备在临时目录生成...")
+    try:
+        temp_root = _run_forge_processor(bxl, mc_ver, loader_ver, report)
+    except Exception as exc:
+        for rel in missing:
+            plan.add_missing(rel)
+        plan.add_warning(f"Forge processor 自动生成失败: {exc}")
+        return
+
+    plan.temp_dirs.append(temp_root)
+    generated = 0
+    for rel in missing:
+        source = temp_root / "client" / rel
+        if _add_core_file(plan, bxl, rel, source_path=source):
+            generated += 1
+            report(f"收集自动生成的 Forge 产物: {Path(rel).name}")
+    if generated != len(missing):
+        plan.add_warning(f"Forge installer 已完成，但仍有 {len(missing) - generated} 个预期产物未生成")
 
 
 def _collect_assets_objects(
@@ -867,6 +1059,56 @@ def collect_core_files(
         bxl, entry_json, plan, visited, _report, allow_downloads,
     )
 
+    # ---------- 4.5 旧版 Forge 补齐 bootstrap 核心 jar ----------
+    # BakaXL 简化版 Forge meta（47.x 及更早）只声明 29 个库，漏掉了：
+    #   forge-universal / forge-client / fmlcore / javafmllanguage /
+    #   lowcodelanguage / mclanguage
+    # 其中 fmlcore 是 FMLLoader 的 MinecraftLocator 必需项，缺失会直接崩溃：
+    #   java.io.IOException: Invalid paths argument, contained no existing paths: [...fmlcore...]
+    # 新版 Forge meta（64+）已完整声明这些条目。
+    # 用 HEAD 探测区分版本：200 才补；404 说明该版本确实没有（如 1.16.5 用旧版
+    # FML、1.19.x 改为 processor 生成），跳过且不误报。
+    if loader_kind == "forge" and loader_ver and allow_downloads:
+        mc_ld = f"{mc_ver}-{loader_ver}"
+        maven = "https://maven.minecraftforge.net/net/minecraftforge"
+        _report(f"检查旧版 Forge bootstrap 组件（{mc_ld}）...")
+
+        def _ensure_forge_jar(rel: str, url: str, optional: bool) -> None:
+            if rel in plan.seen:
+                return
+            if (bxl.minecraft / rel).is_file():
+                _add_core_file(plan, bxl, rel, optional=optional)
+                return
+            status = _probe_url(url)
+            if status == 404:
+                _report(f"  {rel.rsplit('/', 1)[-1]} 该 Forge 版本未分发，跳过")
+                return
+            _add_core_file(plan, bxl, rel, download={"url": url},
+                           allow_download=True, optional=optional)
+
+        # forge universal / client
+        for suffix, optional in (("universal", False), ("client", True)):
+            name = f"forge-{mc_ld}-{suffix}.jar"
+            _ensure_forge_jar(
+                f"libraries/net/minecraftforge/forge/{mc_ld}/{name}",
+                f"{maven}/forge/{mc_ld}/{name}", optional,
+            )
+        # fmlcore + 三种 language provider（1.17+ Forge 启动必需）
+        for art in ("fmlcore", "javafmllanguage", "lowcodelanguage", "mclanguage"):
+            name = f"{art}-{mc_ld}.jar"
+            _ensure_forge_jar(
+                f"libraries/net/minecraftforge/{art}/{mc_ld}/{name}",
+                f"{maven}/{art}/{mc_ld}/{name}", False,
+            )
+
+    # ---------- 4.6 Forge installer processor 产物 ----------
+    # 这些文件不在官方 maven 托管。源机缺失时，在临时目录运行 installer 生成，
+    # 生成结果直接写入导出 zip，不修改源机 BakaXL 数据。
+    if loader_kind == "forge":
+        _collect_forge_processor_files(
+            bxl, entry_json, plan, mc_ver, loader_ver, allow_downloads, _report,
+        )
+
     # ---------- 5. natives ----------
     _collect_natives(bxl, instance, plan)
 
@@ -903,15 +1145,44 @@ def _iter_instance_files(instance: Instance):
 
 
 def _download_core_entry(entry: CoreFileEntry) -> bytes:
-    """按 version.json 的官方 URL 下载单个缺失文件，并校验大小/SHA1。"""
+    """按 version.json 的官方 URL 下载单个缺失文件，并校验大小/SHA1。
+
+    多源 fallback：先试 entry.download_url，404 时依次试 Forge 其他常用源
+    （files.minecraftforge.net / downloads.minecraftforge.org），仅替换 host 部分。
+    """
     if not entry.download_url:
         raise ValueError("无下载地址")
-    req = urllib.request.Request(
-        entry.download_url,
-        headers={"User-Agent": f"BakaXL-Instance-Migrator/{TOOL_VERSION}"},
-    )
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        data = resp.read()
+    import urllib.parse as _uparse
+    parsed = _uparse.urlparse(entry.download_url)
+    base_hosts = [parsed.netloc]
+    # Forge 的几个分发源，保持 path 不变
+    for h in ("maven.minecraftforge.net", "files.minecraftforge.net",
+              "downloads.minecraftforge.org"):
+        if h not in base_hosts:
+            base_hosts.append(h)
+
+    last_err = None
+    for host in base_hosts:
+        url = f"{parsed.scheme}://{host}{parsed.path}"
+        req = urllib.request.Request(
+            url,
+            headers={"User-Agent": f"BakaXL-Instance-Migrator/{TOOL_VERSION}"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                data = resp.read()
+            break  # 下载成功，跳出 host 循环
+        except urllib.error.HTTPError as e:
+            last_err = e
+            if e.code == 404:
+                continue  # 换源
+            raise
+        except Exception as e:
+            last_err = e
+            continue  # 网络/超时 → 换源
+    else:
+        raise last_err or ValueError("所有下载源均失败")
+
     if entry.size is not None and len(data) != entry.size:
         raise ValueError(f"大小不符：期望 {entry.size}，实际 {len(data)}")
     if entry.sha1:
@@ -1014,7 +1285,7 @@ def export_instance(
         }
         zf.writestr("_manifest.json", json.dumps(manifest, indent=2, ensure_ascii=False))
 
-    return ExportResult(
+    result = ExportResult(
         instance_files=total_inst,
         core_files=len(plan.entries),
         complete=not missing,
@@ -1022,6 +1293,8 @@ def export_instance(
         warnings=warnings,
         downloaded_files=downloaded_files,
     )
+    plan.cleanup()
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -1130,6 +1403,11 @@ def import_instance(
                     counter += 1
                     target_dir = bxl.instances / f"{effective_name}_{counter}"
                 effective_name = target_dir.name
+
+        # 纯原版等空实例可能没有任何 .minecraft 文件，这里显式建目录，
+        # 否则 BakaXLMigrator 的列表会因缺少 .minecraft/ 而跳过该实例。
+        target_dir.mkdir(parents=True, exist_ok=True)
+        (target_dir / ".minecraft").mkdir(parents=True, exist_ok=True)
 
         total = len(zf.namelist())
         inst_count = 0
