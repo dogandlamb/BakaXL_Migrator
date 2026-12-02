@@ -23,9 +23,17 @@ from bakaxl_tool import (
 
 APP_TITLE = "BakaXL 实例迁移工具"
 AUTHOR = "dogandlamb"
-BUILD_DATE = "2026.12.01"
+BUILD_DATE = "2026.12.02"
 
-README_TEXT = """(●ˇ∀ˇ●)，你竟然点开了！
+README_HEADER = """作为我第一个AI工程化开发的开源仓库，BakaXL Migrator具有以下亮点：
+1.AGENTS.md。AI会交接，AI会规范，AI会飞！（灵感源自黄阅）
+2.CI/CD。“我会根据冒烟测试分析出可持续交付的方案”（灵感源自龙芯杯CI/CD）
+3.commit tag release。好的版本管理，是一个软件工程师必须具备的品质（灵感源自GGJ）
+4.MIT。你可以随便拿我的代码去商用，去闭源，去二次开发，但你得写上“dogandlamb”的大名！（灵感源自清华龙芯杯团队JIT的仓库）
+5.※和朋友联机！
+未来是孤独的，未来是注定分离的，但BakaXLMigrator为了游戏文件转移而节省下来的时间，使得当下是即兴的，是尽兴的，当下是 永 恒 的！"""
+
+CHANGELOG_TEXT = """(●ˇ∀ˇ●)，你竟然点开了！
 我也不知道这个工具会发展成什么 (ˉ▽ˉ；)...
 所以在这里写下作者的一些话吧（主要是更新日志啦O(∩_∩)O）
 
@@ -53,7 +61,12 @@ README_TEXT = """(●ˇ∀ˇ●)，你竟然点开了！
 
 2026.12.01  V1.1.2
 1.12实例竟然不在列表显示
+
+2026.12.02  V1.2.0
+终于解决forge问题了，有点难(╯▔皿▔)╯
 """
+
+README_TEXT = README_HEADER + "\n\n" + CHANGELOG_TEXT
 
 
 # ------------------------------------------------------------------
@@ -256,7 +269,9 @@ class MigrateApp:
         txt.configure(yscrollcommand=sb.set)
         sb.pack(side="right", fill="y")
         txt.pack(side="left", fill="both", expand=True)
-        txt.insert("1.0", README_TEXT)
+        txt.tag_configure("header_bold", font=("Microsoft YaHei", 10, "bold"))
+        txt.insert("1.0", README_HEADER, "header_bold")
+        txt.insert("end", README_TEXT[len(README_HEADER):])
         txt.configure(state="disabled")
 
         win.bind("<Escape>", lambda e: win.destroy())

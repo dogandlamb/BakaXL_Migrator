@@ -2,6 +2,20 @@
 
 [![Build & Release](https://github.com/dogandlamb/BakaXL_Migrator/actions/workflows/build.yml/badge.svg)](https://github.com/dogandlamb/BakaXL_Migrator/actions/workflows/build.yml)
 
+**作为我第一个AI工程化开发的开源仓库，BakaXL Migrator具有以下亮点：**
+
+**1.AGENTS.md。AI会交接，AI会规范，AI会飞！（灵感源自黄阅）**
+
+**2.CI/CD。“我会根据冒烟测试分析出可持续交付的方案”（灵感源自龙芯杯CI/CD）**
+
+**3.commit tag release。好的版本管理，是一个软件工程师必须具备的品质（灵感源自GGJ）**
+
+**4.MIT。你可以随便拿我的代码去商用，去闭源，去二次开发，但你得写上“dogandlamb”的大名！（灵感源自清华龙芯杯团队JIT的仓库）**
+
+**5.※和朋友联机！**
+
+**未来是孤独的，未来是注定分离的，但BakaXLMigrator为了游戏文件转移而节省下来的时间，使得当下是即兴的，是尽兴的，当下是 永 恒 的！**
+
 BakaXL v4 的一键实例打包 / 迁移工具。把散落在各个文件夹里的实例文件（模组、地图、资源包、配置、核心 jar）精准提取成一个 zip，朋友导入后即可直接在 BakaXL 中启动游戏。
 
 ## 它解决什么问题
@@ -38,6 +52,8 @@ python build.py
 |---|---|
 | `bakaxl_tool.py` | 核心逻辑：实例发现、依赖链解析、导出、导入 |
 | `gui.py` | Tkinter 界面 |
+| `AGENTS.md` | AI 接手与版本发布规范 |
+| `tests/smoke_test.py` | 离线版本、文案与 Forge 收集冒烟测试 |
 | `build.py` | PyInstaller 打包脚本 |
 | `icon.ico` / `logo.png` | 程序图标与界面 logo |
 
@@ -45,8 +61,8 @@ python build.py
 
 `.github/workflows/build.yml`：
 
-- push 到 `main` / 发起 PR → 语法检查 + 构建 + 冒烟测试（主要验证启动 exe 时不会闪退），产物上传为 Artifact
-- push `v*` tag → 额外把 exe 自动发布到 GitHub Releases
+- push 到 `main` / 发起 PR → 语法检查 + 离线核心冒烟测试 + 构建 + GUI 启动测试，产物上传为 Artifact
+- push `v*` tag → 校验 tag 与工具版本一致，复用已通过测试的 exe，按同步后的发布说明自动创建 GitHub Release
 
 ## 更新日志
 
@@ -79,6 +95,9 @@ python build.py
 
 2026.12.01  V1.1.2
 1.12实例竟然不在列表显示
+
+2026.12.02  V1.2.0
+终于解决forge问题了，有点难(╯▔皿▔)╯
 ```
 
 ## License

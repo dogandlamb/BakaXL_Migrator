@@ -49,7 +49,7 @@ from typing import Callable, Optional
 # 常量
 # ---------------------------------------------------------------------------
 
-TOOL_VERSION = "1.1.2"
+TOOL_VERSION = "1.2.0"
 
 # 需要从实例 .minecraft/ 中排除的目录/文件（纯缓存、日志、进程锁）
 INSTANCE_EXCLUDES = {
